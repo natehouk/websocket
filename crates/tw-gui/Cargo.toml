@@ -1,0 +1,19 @@
+[package]
+name = "tw-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.46"
+eframe = "0.38.0"
+egui_plot = "0.39.0"
+parking_lot = "0.13.0"
+rust_decimal = "1.43.0"
+tokio = "1.54.2"
+tw-core.workspace = true
+tw-engine.workspace = true
+tw-exchanges.workspace = true

@@ -1,17 +1,28 @@
-[package]
-name = "websocket"
-version = "0.1.0"
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+default-members = ["crates/tw-app"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
 authors = ["Nate Houk <nate.houk@gmail.com>"]
-edition = "2018"
+license = "MIT"
+repository = "https://github.com/natehouk/websocket"
+rust-version = "1.85"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[workspace.dependencies]
+tw-core = { path = "crates/tw-core" }
+tw-exchanges = { path = "crates/tw-exchanges" }
+tw-engine = { path = "crates/tw-engine" }
+tw-tui = { path = "crates/tw-tui" }
+tw-gui = { path = "crates/tw-gui" }
 
-[dependencies]
-tungstenite = {version = "0.16.0", features = ["native-tls"]}
-url = "2.2.2"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-ordered-float = "2.0"
-derivative = "2.2.0"
-clearscreen = "1.0.9"
-chrono = "0.4.19"
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

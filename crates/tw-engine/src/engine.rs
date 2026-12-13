@@ -1,0 +1,696 @@
+//! The engine event loop. Single writer of [`EngineState`]; UIs read it through
+//! [`EngineHandle::state`] and talk back with [`Command`]s.
+
+use crate::alerts::AlertRule;
+use crate::config::{Config, Mode};
+use crate::journal::Journal;
+use crate::oms::{incremental_fill, IdGen};
+use crate::paper::PaperExchange;
+use crate::risk::RiskManager;
+use crate::sor;
+use crate::state::{EngineState, LogLevel, StrategyInfo};
+use crate::strategy::{Action, Strategy};
+use parking_lot::RwLock;
+use rust_decimal::Decimal;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+use tw_core::{Balance, ClientOrderId, ExchangeId, ExecEvent, Instrument, MarketEvent, Order, OrderRequest, OrderStatus, Side};
+use tw_exchanges::{Credentials, ExecutionClient, FeedHandle, VenueOrder};
+
+#[derive(Debug, Clone)]
+pub enum Command {
+    Place(OrderRequest),
+    Cancel(ClientOrderId),
+    CancelAll,
+    /// Route a parent order across venues by best effective price (IOC legs).
+    SmartOrder {
+        instrument: Instrument,
+        side: Side,
+        qty: Decimal,
+        limit: Option<Decimal>,
+        venues: Vec<ExchangeId>,
+    },
+    /// Market-close every open position (reduce-only).
+    FlattenAll,
+    SetKillSwitch(bool),
+    ToggleStrategy(String),
+    AddAlert(AlertRule),
+    RefreshBalances,
+    Shutdown,
+}
+
+enum Internal {
+    Placed { client_id: String, venue_id: String },
+    PlaceFailed { client_id: String, err: String },
+    Status { client_id: String, vo: VenueOrder },
+    StatusFailed { client_id: String },
+    CancelFailed { client_id: String, err: String },
+    Balances { exchange: ExchangeId, res: Result<Vec<Balance>, String> },
+}
+
+#[derive(Clone)]
+pub struct EngineHandle {
+    pub state: Arc<RwLock<EngineState>>,
+    cmd: mpsc::UnboundedSender<Command>,
+    shutdown: watch::Sender<bool>,
+}
+
+impl EngineHandle {
+    pub fn send(&self, c: Command) {
+        let _ = self.cmd.send(c);
+    }
+    pub fn shutdown(&self) {
+        let _ = self.cmd.send(Command::Shutdown);
+        let _ = self.shutdown.send(true);
+    }
+}
+
+struct Slot {
+    s: Box<dyn Strategy>,
+    enabled: bool,
+}
+
+pub struct Engine {
+    cfg: Config,
+    state: Arc<RwLock<EngineState>>,
+    risk: RiskManager,
+    paper: PaperExchange,
+    ids: IdGen,
+    live: HashMap<ExchangeId, Arc<dyn ExecutionClient>>,
+    strategies: Vec<Slot>,
+    journal: Option<Journal>,
+    recorder: Option<Journal>,
+    md_tx: mpsc::Sender<MarketEvent>,
+    md_rx: mpsc::Receiver<MarketEvent>,
+    cmd_rx: mpsc::UnboundedReceiver<Command>,
+    int_tx: mpsc::UnboundedSender<Internal>,
+    int_rx: mpsc::UnboundedReceiver<Internal>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    feeds: Vec<FeedHandle>,
+    polling: HashSet<String>,
+    ticks: u64,
+}
+
+impl Engine {
+    /// `allow_live` is the CLI's explicit opt-in; live trading also needs `mode = "live"` in config.
+    pub fn new(cfg: Config, allow_live: bool) -> (Engine, EngineHandle) {
+        let mut cfg = cfg;
+        if cfg.mode == Mode::Live && !allow_live {
+            cfg.mode = Mode::Paper;
+        }
+        let mut st = EngineState::new(&cfg);
+        let mut live: HashMap<ExchangeId, Arc<dyn ExecutionClient>> = HashMap::new();
+        if cfg.mode == Mode::Live {
+            let venues: HashSet<ExchangeId> = cfg.markets.iter().map(|m| m.exchange).collect();
+            for ex in venues {
+                if !tw_exchanges::supports_execution(ex) {
+                    st.log(LogLevel::Warn, format!("{ex}: no execution client; market data only"));
+                    continue;
+                }
+                match Credentials::from_env(ex) {
+                    Some(c) => {
+                        if let Some(client) = tw_exchanges::execution_client(ex, c, cfg.testnet) {
+                            live.insert(ex, client);
+                            st.live_venues.push(ex);
+                        }
+                    }
+                    None => {
+                        let [k, s, _] = Credentials::env_var_names(ex);
+                        st.log(LogLevel::Warn, format!("{ex}: set {k} and {s} to trade live"));
+                    }
+                }
+            }
+            st.live_venues.sort();
+            st.log(LogLevel::Warn, format!("LIVE TRADING on: {:?}{}", st.live_venues, if cfg.testnet { " (testnet)" } else { "" }));
+        } else {
+            st.log(LogLevel::Info, "paper trading mode — no real orders will be sent");
+        }
+        let strategies: Vec<Slot> = cfg.strategies.iter().map(|c| Slot { s: c.build(), enabled: c.enabled() }).collect();
+        let journal = cfg.journal_dir.as_ref().and_then(|d| {
+            let p = d.join(format!("session-{}.jsonl", chrono::Utc::now().format("%Y%m%d-%H%M%S")));
+            Journal::open(&p).map_err(|e| st.log(LogLevel::Error, format!("journal: {e}"))).ok()
+        });
+        let recorder =
+            cfg.record_path.as_ref().and_then(|p| Journal::open(p).map_err(|e| st.log(LogLevel::Error, format!("recorder: {e}"))).ok());
+        let state = Arc::new(RwLock::new(st));
+        let (md_tx, md_rx) = mpsc::channel(65_536);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (int_tx, int_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = EngineHandle { state: state.clone(), cmd: cmd_tx, shutdown: shutdown_tx.clone() };
+        let engine = Engine {
+            risk: RiskManager::new(cfg.risk.clone()),
+            paper: PaperExchange::new(cfg.paper.clone()),
+            cfg,
+            state,
+            ids: IdGen::default(),
+            live,
+            strategies,
+            journal,
+            recorder,
+            md_tx,
+            md_rx,
+            cmd_rx,
+            int_tx,
+            int_rx,
+            shutdown_tx,
+            shutdown_rx,
+            feeds: vec![],
+            polling: HashSet::new(),
+            ticks: 0,
+        };
+        (engine, handle)
+    }
+
+    /// Connect to every configured venue.
+    pub fn spawn_feeds(&mut self) {
+        for m in self.cfg.markets.clone() {
+            let h = tw_exchanges::market_data_protocols(m.exchange, &m.instruments, self.md_tx.clone(), self.shutdown_rx.clone());
+            self.feeds.extend(h);
+        }
+        let n = self.feeds.len();
+        self.state.write().log(LogLevel::Info, format!("started {n} market-data connections"));
+    }
+
+    /// Feed a recording instead of live venues.
+    pub fn spawn_replay(&mut self, path: PathBuf, speed: f64) {
+        let tx = self.md_tx.clone();
+        let rx = self.shutdown_rx.clone();
+        self.state.write().log(LogLevel::Info, format!("replaying {} at {speed}x", path.display()));
+        tw_exchanges::ensure_crypto_provider();
+        crate::replay::spawn_replay(path, speed, tx, rx);
+    }
+
+    /// Sender for injecting market events (tests, custom feeds).
+    pub fn market_sender(&self) -> mpsc::Sender<MarketEvent> {
+        self.md_tx.clone()
+    }
+
+    pub async fn run(mut self) {
+        self.publish_strategies();
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        let mut shutdown = self.shutdown_rx.clone();
+        loop {
+            tokio::select! {
+                Some(ev) = self.md_rx.recv() => {
+                    self.on_market(ev);
+                    // Drain a burst before yielding so UIs see coherent frames.
+                    for _ in 0..512 {
+                        match self.md_rx.try_recv() {
+                            Ok(ev) => self.on_market(ev),
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Some(c) = self.cmd_rx.recv() => {
+                    if matches!(c, Command::Shutdown) { break; }
+                    self.on_command(c);
+                }
+                Some(i) = self.int_rx.recv() => self.on_internal(i),
+                _ = tick.tick() => self.on_tick(),
+                _ = shutdown.changed() => break,
+            }
+        }
+        self.stop().await;
+    }
+
+    async fn stop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        // Cancel resting orders on the way out so nothing is left working.
+        let open: Vec<String> = self.state.read().open_orders().map(|o| o.client_id.clone()).collect();
+        for id in open {
+            self.cancel(&id);
+        }
+        if let Some(j) = self.journal.as_mut() {
+            let _ = j.flush();
+        }
+        if let Some(r) = self.recorder.as_mut() {
+            let _ = r.flush();
+        }
+        for f in self.feeds.drain(..) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), f.task).await;
+        }
+    }
+
+    fn on_market(&mut self, ev: MarketEvent) {
+        if let Some(r) = self.recorder.as_mut() {
+            let _ = r.write("md", &ev);
+        }
+        if let MarketEvent::Status { exchange, status, detail } = &ev {
+            let lvl = match status {
+                tw_core::ConnectionStatus::Connected | tw_core::ConnectionStatus::Connecting => LogLevel::Info,
+                _ => LogLevel::Warn,
+            };
+            self.state.write().log(lvl, format!("{exchange}: {status:?} {detail}"));
+        }
+        self.state.write().market.apply(&ev);
+        let fills = {
+            let st = self.state.read();
+            self.paper.on_market(&ev, &st.market)
+        };
+        let mut actions = vec![];
+        {
+            let st = self.state.read();
+            for slot in self.strategies.iter_mut().filter(|s| s.enabled) {
+                let id = slot.s.id().to_string();
+                actions.extend(slot.s.on_market(&st, &ev).into_iter().map(|a| (id.clone(), a)));
+            }
+        }
+        self.pump(fills, actions);
+    }
+
+    /// Apply exec events and strategy actions until both queues are empty.
+    fn pump(&mut self, exec: Vec<ExecEvent>, actions: Vec<(String, Action)>) {
+        let mut exec: VecDeque<ExecEvent> = exec.into();
+        let mut actions: VecDeque<(String, Action)> = actions.into();
+        let mut guard = 0;
+        while (!exec.is_empty() || !actions.is_empty()) && guard < 10_000 {
+            guard += 1;
+            if let Some(e) = exec.pop_front() {
+                if let Some(order) = self.apply_exec(e) {
+                    let st = self.state.read();
+                    for slot in self.strategies.iter_mut().filter(|s| s.enabled && s.s.id() == order.request.tag) {
+                        let id = slot.s.id().to_string();
+                        actions.extend(slot.s.on_order(&st, &order).into_iter().map(|a| (id.clone(), a)));
+                    }
+                }
+                continue;
+            }
+            if let Some((sid, a)) = actions.pop_front() {
+                match a {
+                    Action::Place(mut req) => {
+                        if req.tag.is_empty() {
+                            req.tag = sid;
+                        }
+                        exec.extend(self.submit(req).1);
+                    }
+                    Action::Cancel(id) => exec.extend(self.cancel(&id)),
+                    Action::CancelMine => {
+                        let ids: Vec<String> =
+                            self.state.read().open_orders().filter(|o| o.request.tag == sid).map(|o| o.client_id.clone()).collect();
+                        for id in ids {
+                            exec.extend(self.cancel(&id));
+                        }
+                    }
+                    Action::Log(m) => self.state.write().log(LogLevel::Info, format!("[{sid}] {m}")),
+                }
+            }
+        }
+    }
+
+    /// Returns the updated order when an exec event touched one.
+    fn apply_exec(&mut self, e: ExecEvent) -> Option<Order> {
+        let mut st = self.state.write();
+        match e {
+            ExecEvent::OrderUpdate(u) => {
+                let o = st.orders.get_mut(&u.client_id)?;
+                let keep_filled = o.status == OrderStatus::Filled;
+                if !keep_filled {
+                    o.status = u.status;
+                }
+                if u.venue_id.is_some() {
+                    o.venue_id = u.venue_id.clone();
+                }
+                if u.reject_reason.is_some() {
+                    o.reject_reason = u.reject_reason.clone();
+                }
+                o.updated_ms = tw_core::now_ms();
+                let o = o.clone();
+                if o.status == OrderStatus::Rejected {
+                    let r = o.reject_reason.clone().unwrap_or_default();
+                    st.log(
+                        LogLevel::Warn,
+                        format!("rejected {} {} {} {}: {r}", o.request.exchange, o.request.side, o.request.qty, o.request.instrument),
+                    );
+                }
+                drop(st);
+                if let Some(j) = self.journal.as_mut() {
+                    let _ = j.write("order", &o);
+                }
+                Some(o)
+            }
+            ExecEvent::Fill(f) => {
+                let o = st.orders.get_mut(&f.client_id)?;
+                o.apply_fill(&f);
+                let o = o.clone();
+                st.portfolio.apply_fill(&f);
+                let tag = if o.paper { "PAPER" } else { "LIVE" };
+                st.log(
+                    LogLevel::Trade,
+                    format!(
+                        "{tag} fill {} {} {} {} @ {} fee {}",
+                        f.exchange,
+                        f.side,
+                        f.qty,
+                        f.instrument,
+                        f.price.round_dp(8),
+                        f.fee.round_dp(6)
+                    ),
+                );
+                drop(st);
+                if let Some(j) = self.journal.as_mut() {
+                    let _ = j.write("fill", &f);
+                }
+                Some(o)
+            }
+            ExecEvent::Balances(b) => {
+                st.portfolio.set_balances(b);
+                None
+            }
+        }
+    }
+
+    /// Risk-check and route one order. Returns (client id, immediate exec events).
+    fn submit(&mut self, req: OrderRequest) -> (Option<String>, Vec<ExecEvent>) {
+        let check = {
+            let st = self.state.read();
+            self.risk.check(&req, &st)
+        };
+        if let Err(why) = check {
+            self.state
+                .write()
+                .log(LogLevel::Warn, format!("risk reject {} {} {} {}: {why}", req.exchange, req.side, req.qty, req.instrument));
+            return (None, vec![]);
+        }
+        let id = self.ids.next_id();
+        let live_client = if self.cfg.mode == Mode::Live { self.live.get(&req.exchange).cloned() } else { None };
+        if self.cfg.mode == Mode::Live && live_client.is_none() {
+            self.state.write().log(LogLevel::Warn, format!("{} is not enabled for live trading", req.exchange));
+            return (None, vec![]);
+        }
+        let order = Order::new(id.clone(), req.clone(), live_client.is_none());
+        {
+            let mut st = self.state.write();
+            let kind = if order.paper { "paper" } else { "LIVE" };
+            st.log(
+                LogLevel::Info,
+                format!(
+                    "{kind} order {id} {} {} {} {} {:?}{}",
+                    req.exchange,
+                    req.side,
+                    req.qty,
+                    req.instrument,
+                    req.order_type,
+                    req.price.map(|p| format!(" @ {p}")).unwrap_or_default()
+                ),
+            );
+            st.orders.insert(id.clone(), order.clone());
+            // keep the order map bounded
+            if st.orders.len() > 5000 {
+                let done: Vec<String> =
+                    st.orders.iter().filter(|(_, o)| o.status.is_terminal()).map(|(k, _)| k.clone()).take(1000).collect();
+                for k in done {
+                    st.orders.remove(&k);
+                }
+            }
+        }
+        if let Some(j) = self.journal.as_mut() {
+            let _ = j.write("order", &order);
+        }
+        match live_client {
+            None => {
+                let ev = {
+                    let st = self.state.read();
+                    self.paper.submit(&order, &st.market)
+                };
+                (Some(id), ev)
+            }
+            Some(client) => {
+                let tx = self.int_tx.clone();
+                let cid = id.clone();
+                tokio::spawn(async move {
+                    let msg = match client.place_order(&cid, &req).await {
+                        Ok(ack) => Internal::Placed { client_id: cid, venue_id: ack.venue_id },
+                        Err(e) => Internal::PlaceFailed { client_id: cid, err: format!("{e:#}") },
+                    };
+                    let _ = tx.send(msg);
+                });
+                (Some(id), vec![])
+            }
+        }
+    }
+
+    fn cancel(&mut self, id: &str) -> Vec<ExecEvent> {
+        let Some(o) = self.state.read().orders.get(id).cloned() else { return vec![] };
+        if o.status.is_terminal() {
+            return vec![];
+        }
+        if o.paper {
+            return self.paper.cancel(id).into_iter().collect();
+        }
+        let Some(client) = self.live.get(&o.request.exchange).cloned() else { return vec![] };
+        if let Some(x) = self.state.write().orders.get_mut(id) {
+            x.status = OrderStatus::PendingCancel;
+        }
+        let tx = self.int_tx.clone();
+        tokio::spawn(async move {
+            if let Err(e) = client.cancel_order(&o.request.instrument, &o.client_id, o.venue_id.as_deref()).await {
+                let _ = tx.send(Internal::CancelFailed { client_id: o.client_id.clone(), err: format!("{e:#}") });
+            }
+        });
+        vec![]
+    }
+
+    fn on_command(&mut self, c: Command) {
+        match c {
+            Command::Place(req) => {
+                let (_, ev) = self.submit(req);
+                self.pump(ev, vec![]);
+            }
+            Command::Cancel(id) => {
+                let ev = self.cancel(&id);
+                self.pump(ev, vec![]);
+            }
+            Command::CancelAll => {
+                let ids: Vec<String> = self.state.read().open_orders().map(|o| o.client_id.clone()).collect();
+                let n = ids.len();
+                let mut ev = vec![];
+                for id in ids {
+                    ev.extend(self.cancel(&id));
+                }
+                self.state.write().log(LogLevel::Info, format!("cancel all: {n} orders"));
+                self.pump(ev, vec![]);
+            }
+            Command::SmartOrder { instrument, side, qty, limit, venues } => {
+                let legs = {
+                    let st = self.state.read();
+                    let allowed: Vec<ExchangeId> = if self.cfg.mode == Mode::Live {
+                        st.live_venues.iter().copied().filter(|v| venues.is_empty() || venues.contains(v)).collect()
+                    } else {
+                        venues.clone()
+                    };
+                    sor::route(&st.market, &instrument, side, qty, limit, &allowed, self.cfg.taker_fee_bps)
+                };
+                let desc: Vec<String> = legs.iter().map(|l| format!("{} {}@≤{}", l.exchange.short(), l.qty, l.limit)).collect();
+                self.state.write().log(
+                    LogLevel::Info,
+                    format!("SOR {side} {qty} {instrument}: {}", if desc.is_empty() { "no liquidity".into() } else { desc.join(", ") }),
+                );
+                let mut ev = vec![];
+                for r in sor::to_orders(&instrument, side, &legs, "sor") {
+                    ev.extend(self.submit(r).1);
+                }
+                self.pump(ev, vec![]);
+            }
+            Command::FlattenAll => {
+                let pos: Vec<(ExchangeId, Instrument, Decimal)> = self
+                    .state
+                    .read()
+                    .portfolio
+                    .positions
+                    .values()
+                    .filter(|p| !p.qty.is_zero())
+                    .map(|p| (p.exchange, p.instrument.clone(), p.qty))
+                    .collect();
+                let mut ev = vec![];
+                for (ex, inst, q) in pos {
+                    let side = if q > Decimal::ZERO { Side::Sell } else { Side::Buy };
+                    let mut r = OrderRequest::market(ex, inst, side, q.abs()).with_tag("flatten");
+                    r.reduce_only = true;
+                    ev.extend(self.submit(r).1);
+                }
+                self.pump(ev, vec![]);
+            }
+            Command::SetKillSwitch(on) => {
+                self.state.write().kill_switch = on;
+                self.state.write().log(LogLevel::Warn, format!("kill switch {}", if on { "ENGAGED" } else { "released" }));
+                if on {
+                    self.on_command(Command::CancelAll);
+                }
+            }
+            Command::ToggleStrategy(id) => {
+                let mut acts = vec![];
+                if let Some(slot) = self.strategies.iter_mut().find(|s| s.s.id() == id) {
+                    slot.enabled = !slot.enabled;
+                    if !slot.enabled {
+                        acts.extend(slot.s.on_stop().into_iter().map(|a| (id.clone(), a)));
+                    }
+                    let on = slot.enabled;
+                    self.state.write().log(LogLevel::Info, format!("strategy {id} {}", if on { "enabled" } else { "disabled" }));
+                }
+                self.publish_strategies();
+                self.pump(vec![], acts);
+            }
+            Command::AddAlert(r) => {
+                let mut st = self.state.write();
+                st.log(LogLevel::Info, format!("alert added: {r:?}"));
+                st.alerts.add(r);
+            }
+            Command::RefreshBalances => self.refresh_balances(),
+            Command::Shutdown => {}
+        }
+    }
+
+    fn refresh_balances(&self) {
+        for (ex, c) in &self.live {
+            let (ex, c, tx) = (*ex, c.clone(), self.int_tx.clone());
+            tokio::spawn(async move {
+                let res = c.balances().await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Internal::Balances { exchange: ex, res });
+            });
+        }
+    }
+
+    fn on_internal(&mut self, i: Internal) {
+        match i {
+            Internal::Placed { client_id, venue_id } => {
+                let u = {
+                    let mut st = self.state.write();
+                    let Some(o) = st.orders.get_mut(&client_id) else { return };
+                    o.venue_id = Some(venue_id);
+                    if o.status == OrderStatus::PendingNew {
+                        o.status = OrderStatus::New;
+                    }
+                    o.clone()
+                };
+                self.pump(vec![ExecEvent::OrderUpdate(u)], vec![]);
+            }
+            Internal::PlaceFailed { client_id, err } => {
+                let u = {
+                    let st = self.state.read();
+                    let Some(o) = st.orders.get(&client_id) else { return };
+                    let mut u = o.clone();
+                    u.status = OrderStatus::Rejected;
+                    u.reject_reason = Some(err);
+                    u
+                };
+                self.pump(vec![ExecEvent::OrderUpdate(u)], vec![]);
+            }
+            Internal::Status { client_id, vo } => {
+                self.polling.remove(&client_id);
+                let Some(o) = self.state.read().orders.get(&client_id).cloned() else { return };
+                let mut ev = vec![];
+                if let Some(f) = incremental_fill(&o, &vo) {
+                    ev.push(ExecEvent::Fill(f));
+                }
+                if vo.status != o.status && !(o.status == OrderStatus::PendingCancel && vo.status.is_open()) {
+                    let mut u = o.clone();
+                    u.status = vo.status;
+                    u.venue_id = Some(vo.venue_id);
+                    ev.push(ExecEvent::OrderUpdate(u));
+                }
+                self.pump(ev, vec![]);
+            }
+            Internal::StatusFailed { client_id } => {
+                self.polling.remove(&client_id);
+            }
+            Internal::CancelFailed { client_id, err } => {
+                let mut st = self.state.write();
+                if let Some(o) = st.orders.get_mut(&client_id) {
+                    if o.status == OrderStatus::PendingCancel {
+                        o.status = if o.filled_qty.is_zero() { OrderStatus::New } else { OrderStatus::PartiallyFilled };
+                    }
+                }
+                st.log(LogLevel::Error, format!("cancel {client_id} failed: {err}"));
+            }
+            Internal::Balances { exchange, res } => match res {
+                Ok(b) => self.state.write().portfolio.set_balances(b),
+                Err(e) => self.state.write().log(LogLevel::Error, format!("{exchange} balances: {e}")),
+            },
+        }
+    }
+
+    fn poll_live_orders(&mut self) {
+        let open: Vec<Order> =
+            self.state.read().open_orders().filter(|o| !o.paper && o.status != OrderStatus::PendingNew).cloned().collect();
+        for o in open {
+            if !self.polling.insert(o.client_id.clone()) {
+                continue;
+            }
+            let Some(c) = self.live.get(&o.request.exchange).cloned() else { continue };
+            let tx = self.int_tx.clone();
+            tokio::spawn(async move {
+                let msg = match c.order_status(&o.request.instrument, &o.client_id, o.venue_id.as_deref()).await {
+                    Ok(vo) => Internal::Status { client_id: o.client_id, vo },
+                    Err(e) => {
+                        tracing::debug!("status {}: {e:#}", o.client_id);
+                        Internal::StatusFailed { client_id: o.client_id }
+                    }
+                };
+                let _ = tx.send(msg);
+            });
+        }
+    }
+
+    fn publish_strategies(&mut self) {
+        let info: Vec<StrategyInfo> = self
+            .strategies
+            .iter()
+            .map(|s| StrategyInfo { id: s.s.id().into(), kind: s.s.kind().into(), enabled: s.enabled, status: s.s.status() })
+            .collect();
+        self.state.write().strategies = info;
+    }
+
+    fn on_tick(&mut self) {
+        self.ticks += 1;
+        let now = tw_core::now_ms();
+        let mut actions = vec![];
+        {
+            let st = self.state.read();
+            for slot in self.strategies.iter_mut().filter(|s| s.enabled) {
+                let id = slot.s.id().to_string();
+                actions.extend(slot.s.on_timer(&st, now).into_iter().map(|a| (id.clone(), a)));
+            }
+        }
+        self.pump(vec![], actions);
+        if self.ticks % 4 == 0 {
+            {
+                let mut st = self.state.write();
+                let fee = st.taker_fee_bps;
+                let st = &mut *st;
+                let msgs = st.alerts.evaluate(&st.market, fee);
+                for m in msgs {
+                    st.log(LogLevel::Alert, format!("ALERT {m}"));
+                }
+                let max = st.chart_points;
+                st.portfolio.sample_equity(&st.market, max);
+            }
+            self.check_session_loss();
+            self.poll_live_orders();
+            self.publish_strategies();
+            if let Some(j) = self.journal.as_mut() {
+                let _ = j.flush();
+            }
+        }
+        if self.ticks % 120 == 1 && !self.live.is_empty() {
+            self.refresh_balances();
+        }
+    }
+
+    fn check_session_loss(&mut self) {
+        let (net, killed) = {
+            let st = self.state.read();
+            (st.portfolio.summary(&st.market).net, st.kill_switch)
+        };
+        if !killed && net < -self.cfg.risk.max_session_loss {
+            self.state
+                .write()
+                .log(LogLevel::Error, format!("session loss {} breached limit {}", net.round_dp(2), self.cfg.risk.max_session_loss));
+            self.on_command(Command::SetKillSwitch(true));
+        }
+    }
+}
