@@ -27,8 +27,14 @@ impl KrakenExec {
     fn next_nonce(&self) -> i64 {
         use std::sync::atomic::Ordering;
         let now = chrono::Utc::now().timestamp_micros();
-        let prev = self.last_nonce.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |p| Some(now.max(p + 1))).unwrap_or(0);
-        now.max(prev + 1)
+        let mut prev = self.last_nonce.load(Ordering::SeqCst);
+        loop {
+            let next = now.max(prev + 1);
+            match self.last_nonce.compare_exchange_weak(prev, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return next,
+                Err(actual) => prev = actual,
+            }
+        }
     }
 
     pub(crate) fn sign(&self, path: &str, nonce: &str, body: &str) -> Result<String> {
