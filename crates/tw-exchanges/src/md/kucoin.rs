@@ -34,13 +34,16 @@ impl WsProtocol for Kucoin {
         Ok(format!("{endpoint}?token={token}&connectId={}", uuid::Uuid::new_v4().simple()))
     }
     fn subscriptions(&mut self) -> Vec<String> {
-        let s = self.syms.natives().join(",");
-        ["/spotMarket/level2Depth50:", "/market/match:", "/market/snapshot:"]
-            .iter()
+        let natives = self.syms.natives();
+        let joined = natives.join(",");
+        // level2Depth50 and match accept a symbol list; snapshot takes one symbol per topic.
+        let mut topics = vec![format!("/spotMarket/level2Depth50:{joined}"), format!("/market/match:{joined}")];
+        topics.extend(natives.iter().map(|s| format!("/market/snapshot:{s}")));
+        topics
+            .into_iter()
             .map(|t| {
                 self.next_id += 1;
-                json!({"id":self.next_id.to_string(),"type":"subscribe","topic":format!("{t}{s}"),"privateChannel":false,"response":true})
-                    .to_string()
+                json!({"id":self.next_id.to_string(),"type":"subscribe","topic":t,"privateChannel":false,"response":true}).to_string()
             })
             .collect()
     }

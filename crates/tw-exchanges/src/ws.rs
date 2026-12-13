@@ -45,6 +45,18 @@ pub trait WsProtocol: Send + 'static {
     }
 }
 
+/// Return this from `handle_text` to end the session and reconnect
+/// (venue asked us to, or the stream is unrecoverable).
+#[derive(Debug)]
+pub struct ReconnectRequested(pub String);
+
+impl std::fmt::Display for ReconnectRequested {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "reconnect requested: {}", self.0)
+    }
+}
+impl std::error::Error for ReconnectRequested {}
+
 pub struct FeedHandle {
     pub exchange: ExchangeId,
     pub label: String,
@@ -112,6 +124,8 @@ async fn session<P: WsProtocol>(proto: &mut P, tx: &mpsc::Sender<MarketEvent>, s
     let mut hb_timer = tokio::time::interval(hb.as_ref().map(|h| h.0).unwrap_or(Duration::from_secs(3600)));
     hb_timer.tick().await;
     let stale = proto.stale_after();
+    // Absolute deadline: heartbeat ticks must not extend it, only received data.
+    let mut deadline = tokio::time::Instant::now() + stale;
     let mut out = Vec::with_capacity(64);
     loop {
         tokio::select! {
@@ -124,12 +138,15 @@ async fn session<P: WsProtocol>(proto: &mut P, tx: &mpsc::Sender<MarketEvent>, s
                     sink.send(Message::Text(frame.clone().into())).await?;
                 }
             }
-            msg = tokio::time::timeout(stale, stream.next()) => {
+            _ = tokio::time::sleep_until(deadline) => {
+                anyhow::bail!("no data for {}s", stale.as_secs());
+            }
+            msg = stream.next() => {
                 let msg = match msg {
-                    Err(_) => anyhow::bail!("no data for {}s", stale.as_secs()),
-                    Ok(None) => return Ok(()),
-                    Ok(Some(m)) => m?,
+                    None => return Ok(()),
+                    Some(m) => m?,
                 };
+                deadline = tokio::time::Instant::now() + stale;
                 let replies = match msg {
                     Message::Text(t) => proto.handle_text(t.as_str(), &mut out),
                     Message::Binary(b) => proto.handle_binary(&b, &mut out),
@@ -139,6 +156,7 @@ async fn session<P: WsProtocol>(proto: &mut P, tx: &mpsc::Sender<MarketEvent>, s
                 };
                 match replies {
                     Ok(r) => for frame in r { sink.send(Message::Text(frame.into())).await?; },
+                    Err(e) if e.is::<ReconnectRequested>() => return Err(e),
                     Err(e) => debug!(target: "feed", "{} parse error: {e:#}", proto.label()),
                 }
                 for ev in out.drain(..) {

@@ -9,11 +9,26 @@ use tw_core::{OrderType, TimeInForce};
 
 pub struct KrakenExec {
     creds: Credentials,
+    /// Kraken rejects non-increasing nonces per key, including under concurrency.
+    last_nonce: std::sync::atomic::AtomicI64,
+}
+
+/// Kraken accepts free-text client ids of at most 18 characters.
+pub fn kraken_clid(id: &str) -> String {
+    let c: Vec<char> = id.chars().collect();
+    c[c.len().saturating_sub(18)..].iter().collect()
 }
 
 impl KrakenExec {
     pub fn new(creds: Credentials) -> Self {
-        Self { creds }
+        Self { creds, last_nonce: std::sync::atomic::AtomicI64::new(0) }
+    }
+
+    fn next_nonce(&self) -> i64 {
+        use std::sync::atomic::Ordering;
+        let now = chrono::Utc::now().timestamp_micros();
+        let prev = self.last_nonce.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |p| Some(now.max(p + 1))).unwrap_or(0);
+        now.max(prev + 1)
     }
 
     pub(crate) fn sign(&self, path: &str, nonce: &str, body: &str) -> Result<String> {
@@ -25,7 +40,7 @@ impl KrakenExec {
     }
 
     async fn private(&self, method: &str, mut params: Vec<(String, String)>) -> Result<Value> {
-        let nonce = (tw_core::now_ms() * 1000).to_string();
+        let nonce = self.next_nonce().to_string();
         params.insert(0, ("nonce".into(), nonce.clone()));
         let body = super::binance::serde_urlencoded_pairs(&params);
         let path = format!("/0/private/{method}");
@@ -64,7 +79,7 @@ impl ExecutionClient for KrakenExec {
             ("type".into(), req.side.as_lower().into()),
             ("volume".into(), fmt_dec(req.qty)),
             ("pair".into(), pair(&req.instrument)),
-            ("cl_ord_id".into(), client_id.into()),
+            ("cl_ord_id".into(), kraken_clid(client_id)),
         ];
         if req.order_type != OrderType::Market {
             p.push(("price".into(), fmt_dec(price_of(req)?)));
@@ -86,7 +101,7 @@ impl ExecutionClient for KrakenExec {
     }
 
     async fn cancel_order(&self, _i: &Instrument, client_id: &str, _v: Option<&str>) -> Result<()> {
-        self.private("CancelOrder", vec![("cl_ord_id".into(), client_id.into())]).await?;
+        self.private("CancelOrder", vec![("cl_ord_id".into(), kraken_clid(client_id))]).await?;
         Ok(())
     }
 
@@ -130,6 +145,15 @@ impl ExecutionClient for KrakenExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonces_and_ids() {
+        let k = KrakenExec::new(Credentials { api_key: "k".into(), api_secret: "c2VjcmV0".into(), passphrase: None });
+        let (a, b) = (k.next_nonce(), k.next_nonce());
+        assert!(b > a);
+        assert_eq!(kraken_clid("tw1734567890123000042"), "734567890123000042");
+        assert!(kraken_clid("tw1734567890123000042").len() <= 18);
+    }
 
     #[test]
     fn signature_matches_kraken_docs() {

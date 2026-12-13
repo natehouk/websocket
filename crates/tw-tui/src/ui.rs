@@ -373,6 +373,7 @@ fn status_style(s: OrderStatus) -> Style {
 fn orders(f: &mut Frame, r: Rect, app: &mut App) {
     let st = app.h.state.read();
     let list = orders_sorted(&st);
+    app.selected_order = list.get(app.sel[3].min(list.len().saturating_sub(1))).map(|o| o.client_id.clone());
     let rows: Vec<Row> = list
         .iter()
         .map(|o| {
@@ -663,10 +664,24 @@ fn ticket(f: &mut Frame, area: Rect, app: &App) {
         OrderType::PostOnly => "POST-ONLY",
     };
     let venue_label = if t.smart { "SMART ROUTE (all venues)".to_string() } else { t.exchange.display_name().to_string() };
+    let mode = if t.smart {
+        if st.mode == Mode::Live {
+            "LIVE venues only"
+        } else {
+            "paper"
+        }
+    } else if st.is_live(t.exchange) {
+        "LIVE"
+    } else {
+        "paper"
+    };
+    // Market orders are valued at mid, never at a stale limit price left in the field.
+    let typed_px = if t.order_type == OrderType::Market { None } else { rust_decimal::Decimal::from_str_exact(&t.price).ok() };
     let notional = rust_decimal::Decimal::from_str_exact(&t.qty)
         .ok()
-        .zip(rust_decimal::Decimal::from_str_exact(&t.price).ok().or(md.and_then(|m| m.mid())))
-        .map(|(q, p)| money(q * p))
+        .zip(typed_px.or(md.and_then(|m| m.mid())))
+        .and_then(|(q, p)| q.checked_mul(p))
+        .map(money)
         .unwrap_or("-".into());
     let mut lines = vec![
         Line::from(vec![
@@ -681,7 +696,7 @@ fn ticket(f: &mut Frame, area: Rect, app: &App) {
         field(Field::Price, "Price", if t.order_type == OrderType::Market { "market".into() } else { format!("{}▏", t.price) }),
         field(Field::Route, "Venue", format!("◀ {venue_label} ▶")),
         Line::from(""),
-        Line::from(format!("  notional ≈ {notional}   mode {}", if st.is_live(t.exchange) { "LIVE" } else { "paper" })),
+        Line::from(format!("  notional ≈ {notional}   mode {mode}")),
     ];
     if let Some(e) = &t.error {
         lines.push(Line::from(Span::styled(format!("  {e}"), Style::new().fg(DOWN))));

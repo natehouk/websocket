@@ -53,20 +53,29 @@ impl MarketMaker {
         if now - self.last_quote_ms < 250 {
             return vec![];
         }
+        if my_open > 0 {
+            // Pull old quotes first; place replacements once they are confirmed gone,
+            // so live quotes never stack (double exposure) while cancels are in flight.
+            self.last_fair = None;
+            return vec![Action::CancelMine];
+        }
         let inv = st.portfolio.position(self.exchange, &self.instrument).map(|p| p.qty).unwrap_or_default();
         let skew = bps(self.skew_bps_per_unit) * inv * fair;
         let half = bps(self.half_spread_bps) * fair;
         let bid = tick_round(fair - half - skew);
         let ask = tick_round(fair + half - skew);
-        let mut acts = vec![Action::CancelMine];
-        if inv < self.max_inventory {
+        let mut acts = vec![];
+        // Never quote more than the remaining inventory allowance on each side.
+        let bid_qty = self.size.min(self.max_inventory - inv);
+        let ask_qty = self.size.min(self.max_inventory + inv);
+        if bid_qty > Decimal::ZERO {
             acts.push(Action::Place(
-                OrderRequest::limit(self.exchange, self.instrument.clone(), Side::Buy, self.size, bid).post_only().with_tag(&self.id),
+                OrderRequest::limit(self.exchange, self.instrument.clone(), Side::Buy, bid_qty, bid).post_only().with_tag(&self.id),
             ));
         }
-        if inv > -self.max_inventory {
+        if ask_qty > Decimal::ZERO {
             acts.push(Action::Place(
-                OrderRequest::limit(self.exchange, self.instrument.clone(), Side::Sell, self.size, ask).post_only().with_tag(&self.id),
+                OrderRequest::limit(self.exchange, self.instrument.clone(), Side::Sell, ask_qty, ask).post_only().with_tag(&self.id),
             ));
         }
         self.last_fair = Some(fair);
@@ -99,7 +108,7 @@ impl Strategy for MarketMaker {
     }
     fn on_order(&mut self, st: &EngineState, o: &Order) -> Vec<Action> {
         // Requote promptly after fills so inventory skew applies.
-        if o.filled_qty > Decimal::ZERO && o.status.is_terminal() {
+        if o.filled_qty > Decimal::ZERO {
             self.last_fair = None;
             return self.requote(st, tw_core::now_ms());
         }

@@ -29,6 +29,9 @@ pub fn levels(v: Option<&Value>) -> Result<Vec<Level>> {
     arr.iter()
         .map(|l| {
             let a = l.as_array().ok_or_else(|| anyhow!("level not array"))?;
+            if a.len() < 2 {
+                return Err(anyhow!("level has {} fields", a.len()));
+            }
             Ok(Level::new(dec(&a[0])?, dec(&a[1])?))
         })
         .collect()
@@ -100,6 +103,12 @@ mod tests {
         assert_eq!(dec(&json!("0.10000")).unwrap(), dec!(0.1));
         assert_eq!(dec(&json!(42150.5)).unwrap(), dec!(42150.5));
         assert_eq!(dec(&json!("1e-5")).unwrap(), dec!(0.00001));
+    }
+
+    #[test]
+    fn short_levels_are_errors_not_panics() {
+        assert!(levels(Some(&json!([["1"]]))).is_err());
+        assert!(levels(Some(&json!([]))).unwrap().is_empty());
     }
 
     #[test]

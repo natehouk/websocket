@@ -81,5 +81,5 @@ impl MarketEvent {
 pub enum ExecEvent {
     OrderUpdate(Order),
     Fill(Fill),
-    Balances(Vec<Balance>),
+    Balances { exchange: ExchangeId, balances: Vec<Balance> },
 }

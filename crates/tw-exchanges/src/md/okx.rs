@@ -11,6 +11,8 @@ use tw_core::InstrumentKind;
 
 pub struct Okx {
     syms: SymbolMap,
+    /// instId → contract value in base units (swaps only).
+    ct_val: std::collections::HashMap<String, rust_decimal::Decimal>,
 }
 
 pub fn okx_inst_id(i: &Instrument) -> String {
@@ -22,7 +24,7 @@ pub fn okx_inst_id(i: &Instrument) -> String {
 
 impl Okx {
     pub fn new(instruments: &[Instrument]) -> Self {
-        Self { syms: SymbolMap::new(instruments, okx_inst_id) }
+        Self { syms: SymbolMap::new(instruments, okx_inst_id), ct_val: Default::default() }
     }
 }
 
@@ -32,6 +34,21 @@ impl WsProtocol for Okx {
         ExchangeId::Okx
     }
     async fn url(&mut self) -> Result<String> {
+        let swaps: Vec<String> = self.syms.instruments.iter().filter(|i| i.kind == InstrumentKind::Perp).map(okx_inst_id).collect();
+        if !swaps.is_empty() && self.ct_val.is_empty() {
+            let v: Value =
+                crate::exec::http().get("https://www.okx.com/api/v5/public/instruments?instType=SWAP").send().await?.json().await?;
+            for i in v["data"].as_array().into_iter().flatten() {
+                if let (Some(id), Ok(cv)) = (i["instId"].as_str(), dec(&i["ctVal"])) {
+                    if swaps.iter().any(|s| s == id) {
+                        self.ct_val.insert(id.to_string(), cv);
+                    }
+                }
+            }
+            if let Some(missing) = swaps.iter().find(|s| !self.ct_val.contains_key(*s)) {
+                anyhow::bail!("okx: no contract value for {missing}");
+            }
+        }
         Ok("wss://ws.okx.com:8443/ws/v5/public".into())
     }
     fn subscriptions(&mut self) -> Vec<String> {
@@ -50,6 +67,8 @@ impl WsProtocol for Okx {
         let Some(inst) = v["arg"]["instId"].as_str().and_then(|s| self.syms.get(s)).cloned() else { return Ok(vec![]) };
         let ch = v["arg"]["channel"].as_str().unwrap_or_default();
         let ex = ExchangeId::Okx;
+        let mult = v["arg"]["instId"].as_str().and_then(|id| self.ct_val.get(id)).copied().unwrap_or(rust_decimal::Decimal::ONE);
+        let scale = |lv: Vec<Level>| lv.into_iter().map(|l| Level::new(l.price, l.qty * mult)).collect::<Vec<_>>();
         for d in v["data"].as_array().into_iter().flatten() {
             match ch {
                 "books" | "books5" | "bbo-tbt" => {
@@ -58,8 +77,8 @@ impl WsProtocol for Okx {
                         ex,
                         &inst,
                         kind,
-                        levels(d.get("bids"))?,
-                        levels(d.get("asks"))?,
+                        scale(levels(d.get("bids"))?),
+                        scale(levels(d.get("asks"))?),
                         d["seqId"].as_u64(),
                         ts_ms(d.get("ts")),
                     ));
@@ -68,7 +87,7 @@ impl WsProtocol for Okx {
                     exchange: ex,
                     instrument: inst.clone(),
                     price: dec(&d["px"])?,
-                    qty: dec(&d["sz"])?,
+                    qty: dec(&d["sz"])? * mult,
                     side: d["side"].as_str().and_then(side_from),
                     ts_ms: ts_ms(d.get("ts")),
                     id: d.get("tradeId").map(str_of),
@@ -111,6 +130,7 @@ mod tests {
     #[test]
     fn parse() {
         let mut p = Okx::new(&[Instrument::spot("BTC", "USDT"), Instrument::perp("BTC", "USDT")]);
+        p.ct_val.insert("BTC-USDT-SWAP".into(), dec!(0.01));
         let ev = feed(
             &mut p,
             &[
@@ -120,6 +140,7 @@ mod tests {
             ],
         );
         assert_eq!(books(&ev)[0].seq, Some(123456));
+        assert_eq!(books(&ev)[0].asks[0].qty, dec!(4.15)); // 415 contracts × 0.01 BTC
         assert_eq!(trades(&ev)[0].instrument.kind, InstrumentKind::Spot);
         assert_eq!(tickers(&ev)[0].change_24h_pct, Some(dec!(10)));
     }

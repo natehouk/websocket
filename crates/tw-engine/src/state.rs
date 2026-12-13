@@ -69,7 +69,7 @@ impl EngineState {
             live_venues: vec![],
             taker_fee_bps: cfg.taker_fee_bps,
             chart_points: cfg.chart_points,
-            recording: cfg.record_path.is_some(),
+            recording: false,
         }
     }
 

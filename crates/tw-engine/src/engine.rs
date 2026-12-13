@@ -92,6 +92,8 @@ pub struct Engine {
     shutdown_rx: watch::Receiver<bool>,
     feeds: Vec<FeedHandle>,
     polling: HashSet<String>,
+    /// Live orders cancelled before the venue acknowledged them.
+    cancel_after_ack: HashSet<String>,
     ticks: u64,
 }
 
@@ -136,6 +138,7 @@ impl Engine {
         });
         let recorder =
             cfg.record_path.as_ref().and_then(|p| Journal::open(p).map_err(|e| st.log(LogLevel::Error, format!("recorder: {e}"))).ok());
+        st.recording = recorder.is_some();
         let state = Arc::new(RwLock::new(st));
         let (md_tx, md_rx) = mpsc::channel(65_536);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -161,6 +164,7 @@ impl Engine {
             shutdown_rx,
             feeds: vec![],
             polling: HashSet::new(),
+            cancel_after_ack: HashSet::new(),
             ticks: 0,
         };
         (engine, handle)
@@ -182,7 +186,16 @@ impl Engine {
         let rx = self.shutdown_rx.clone();
         self.state.write().log(LogLevel::Info, format!("replaying {} at {speed}x", path.display()));
         tw_exchanges::ensure_crypto_provider();
-        crate::replay::spawn_replay(path, speed, tx, rx);
+        let task = crate::replay::spawn_replay(path.clone(), speed, tx, rx);
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            let (lvl, msg) = match task.await {
+                Ok(Ok(n)) => (LogLevel::Info, format!("replay finished: {n} events from {}", path.display())),
+                Ok(Err(e)) => (LogLevel::Error, format!("replay {} failed: {e:#}", path.display())),
+                Err(e) => (LogLevel::Error, format!("replay task panicked: {e}")),
+            };
+            state.write().log(lvl, msg);
+        });
     }
 
     /// Sender for injecting market events (tests, custom feeds).
@@ -221,9 +234,28 @@ impl Engine {
     async fn stop(&mut self) {
         let _ = self.shutdown_tx.send(true);
         // Cancel resting orders on the way out so nothing is left working.
-        let open: Vec<String> = self.state.read().open_orders().map(|o| o.client_id.clone()).collect();
-        for id in open {
-            self.cancel(&id);
+        let open: Vec<Order> = self.state.read().open_orders().cloned().collect();
+        let mut pending = vec![];
+        for o in open {
+            if o.paper {
+                self.paper.cancel(&o.client_id);
+            } else if let Some(c) = self.live.get(&o.request.exchange).cloned() {
+                pending.push(async move {
+                    let r = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        c.cancel_order(&o.request.instrument, &o.client_id, o.venue_id.as_deref()),
+                    )
+                    .await;
+                    (o.client_id, r)
+                });
+            }
+        }
+        for (id, r) in futures_util::future::join_all(pending).await {
+            match r {
+                Ok(Ok(())) => tracing::info!("shutdown: cancelled {id}"),
+                Ok(Err(e)) => tracing::error!("shutdown: cancel {id} failed: {e:#} — check the venue"),
+                Err(_) => tracing::error!("shutdown: cancel {id} timed out — check the venue"),
+            }
         }
         if let Some(j) = self.journal.as_mut() {
             let _ = j.flush();
@@ -268,16 +300,26 @@ impl Engine {
         let mut exec: VecDeque<ExecEvent> = exec.into();
         let mut actions: VecDeque<(String, Action)> = actions.into();
         let mut guard = 0;
-        while (!exec.is_empty() || !actions.is_empty()) && guard < 10_000 {
-            guard += 1;
+        while !exec.is_empty() || !actions.is_empty() {
+            // Exec events (fills!) are always applied; only strategy actions are bounded.
             if let Some(e) = exec.pop_front() {
                 if let Some(order) = self.apply_exec(e) {
                     let st = self.state.read();
-                    for slot in self.strategies.iter_mut().filter(|s| s.enabled && s.s.id() == order.request.tag) {
+                    for slot in self.strategies.iter_mut().filter(|s| s.s.id() == order.request.tag) {
                         let id = slot.s.id().to_string();
-                        actions.extend(slot.s.on_order(&st, &order).into_iter().map(|a| (id.clone(), a)));
+                        // Disabled strategies still do their accounting; their actions are dropped.
+                        let acts = slot.s.on_order(&st, &order);
+                        if slot.enabled {
+                            actions.extend(acts.into_iter().map(|a| (id.clone(), a)));
+                        }
                     }
                 }
+                continue;
+            }
+            guard += 1;
+            if guard > 10_000 {
+                self.state.write().log(LogLevel::Error, format!("strategy action loop limit hit; dropped {} actions", actions.len()));
+                actions.clear();
                 continue;
             }
             if let Some((sid, a)) = actions.pop_front() {
@@ -287,6 +329,26 @@ impl Engine {
                             req.tag = sid;
                         }
                         exec.extend(self.submit(req).1);
+                    }
+                    Action::PlaceGroup(reqs) => {
+                        // All legs pass risk, or none are sent.
+                        let reqs: Vec<OrderRequest> = reqs
+                            .into_iter()
+                            .map(|mut r| {
+                                if r.tag.is_empty() {
+                                    r.tag = sid.clone();
+                                }
+                                r
+                            })
+                            .collect();
+                        match self.precheck(&reqs) {
+                            Ok(()) => {
+                                for r in reqs {
+                                    exec.extend(self.submit_inner(r, false).1);
+                                }
+                            }
+                            Err(why) => self.state.write().log(LogLevel::Warn, format!("[{sid}] order group rejected: {why}")),
+                        }
                     }
                     Action::Cancel(id) => exec.extend(self.cancel(&id)),
                     Action::CancelMine => {
@@ -335,7 +397,11 @@ impl Engine {
             }
             ExecEvent::Fill(f) => {
                 let o = st.orders.get_mut(&f.client_id)?;
+                let was_cancelling = o.status == OrderStatus::PendingCancel;
                 o.apply_fill(&f);
+                if was_cancelling && o.status == OrderStatus::PartiallyFilled {
+                    o.status = OrderStatus::PendingCancel;
+                }
                 let o = o.clone();
                 st.portfolio.apply_fill(&f);
                 let tag = if o.paper { "PAPER" } else { "LIVE" };
@@ -357,8 +423,8 @@ impl Engine {
                 }
                 Some(o)
             }
-            ExecEvent::Balances(b) => {
-                st.portfolio.set_balances(b);
+            ExecEvent::Balances { exchange, balances } => {
+                st.portfolio.set_balances(exchange, balances);
                 None
             }
         }
@@ -366,22 +432,52 @@ impl Engine {
 
     /// Risk-check and route one order. Returns (client id, immediate exec events).
     fn submit(&mut self, req: OrderRequest) -> (Option<String>, Vec<ExecEvent>) {
-        let check = {
-            let st = self.state.read();
-            self.risk.check(&req, &st)
-        };
-        if let Err(why) = check {
-            self.state
-                .write()
-                .log(LogLevel::Warn, format!("risk reject {} {} {} {}: {why}", req.exchange, req.side, req.qty, req.instrument));
-            return (None, vec![]);
+        self.submit_inner(req, true)
+    }
+
+    /// Venue eligibility + risk for a set of orders, without sending any.
+    fn precheck(&mut self, reqs: &[OrderRequest]) -> Result<(), String> {
+        for r in reqs {
+            if self.cfg.mode == Mode::Live && !self.live.contains_key(&r.exchange) {
+                return Err(format!("{} is not enabled for live trading", r.exchange));
+            }
         }
-        let id = self.ids.next_id();
+        let st = self.state.read();
+        for r in reqs {
+            self.risk.check(r, &st).map_err(|e| format!("{} {} {}: {e}", r.exchange, r.side, r.instrument))?;
+        }
+        Ok(())
+    }
+
+    fn submit_inner(&mut self, mut req: OrderRequest, check_risk: bool) -> (Option<String>, Vec<ExecEvent>) {
         let live_client = if self.cfg.mode == Mode::Live { self.live.get(&req.exchange).cloned() } else { None };
+        // Check venue eligibility before spending the order-rate budget.
         if self.cfg.mode == Mode::Live && live_client.is_none() {
             self.state.write().log(LogLevel::Warn, format!("{} is not enabled for live trading", req.exchange));
             return (None, vec![]);
         }
+        if check_risk {
+            let check = {
+                let st = self.state.read();
+                self.risk.check(&req, &st)
+            };
+            if let Err(why) = check {
+                self.state
+                    .write()
+                    .log(LogLevel::Warn, format!("risk reject {} {} {} {}: {why}", req.exchange, req.side, req.qty, req.instrument));
+                return (None, vec![]);
+            }
+        }
+        // Bitget spot market buys are sized in quote: give the client a reference price.
+        if live_client.is_some()
+            && req.exchange == ExchangeId::Bitget
+            && req.order_type == tw_core::OrderType::Market
+            && req.side == Side::Buy
+            && req.price.is_none()
+        {
+            req.price = self.state.read().market.get(req.exchange, &req.instrument).and_then(|m| m.ask());
+        }
+        let id = self.ids.next_id();
         let order = Order::new(id.clone(), req.clone(), live_client.is_none());
         {
             let mut st = self.state.write();
@@ -443,6 +539,11 @@ impl Engine {
             return self.paper.cancel(id).into_iter().collect();
         }
         let Some(client) = self.live.get(&o.request.exchange).cloned() else { return vec![] };
+        if o.status == OrderStatus::PendingNew {
+            // Not acknowledged yet (some venues need the venue id to cancel): cancel on ack.
+            self.cancel_after_ack.insert(o.client_id.clone());
+            return vec![];
+        }
         if let Some(x) = self.state.write().orders.get_mut(id) {
             x.status = OrderStatus::PendingCancel;
         }
@@ -478,12 +579,15 @@ impl Engine {
             Command::SmartOrder { instrument, side, qty, limit, venues } => {
                 let legs = {
                     let st = self.state.read();
-                    let allowed: Vec<ExchangeId> = if self.cfg.mode == Mode::Live {
-                        st.live_venues.iter().copied().filter(|v| venues.is_empty() || venues.contains(v)).collect()
+                    let allowed: Option<Vec<ExchangeId>> = if self.cfg.mode == Mode::Live {
+                        // Live: only venues that can trade; an empty set routes nowhere.
+                        Some(st.live_venues.iter().copied().filter(|v| venues.is_empty() || venues.contains(v)).collect())
+                    } else if venues.is_empty() {
+                        None
                     } else {
-                        venues.clone()
+                        Some(venues.clone())
                     };
-                    sor::route(&st.market, &instrument, side, qty, limit, &allowed, self.cfg.taker_fee_bps)
+                    sor::route(&st.market, &instrument, side, qty, limit, allowed.as_deref(), self.cfg.taker_fee_bps)
                 };
                 let desc: Vec<String> = legs.iter().map(|l| format!("{} {}@≤{}", l.exchange.short(), l.qty, l.limit)).collect();
                 self.state.write().log(
@@ -497,15 +601,35 @@ impl Engine {
                 self.pump(ev, vec![]);
             }
             Command::FlattenAll => {
-                let pos: Vec<(ExchangeId, Instrument, Decimal)> = self
-                    .state
-                    .read()
-                    .portfolio
-                    .positions
-                    .values()
-                    .filter(|p| !p.qty.is_zero())
-                    .map(|p| (p.exchange, p.instrument.clone(), p.qty))
-                    .collect();
+                let pos: Vec<(ExchangeId, Instrument, Decimal)> = {
+                    let st = self.state.read();
+                    st.portfolio
+                        .positions
+                        .values()
+                        .filter(|p| !p.qty.is_zero())
+                        .map(|p| {
+                            // Closing quantity already working (e.g. an earlier flatten still open).
+                            let closing_side = if p.qty > Decimal::ZERO { Side::Sell } else { Side::Buy };
+                            let working: Decimal = st
+                                .open_orders()
+                                .filter(|o| {
+                                    o.request.exchange == p.exchange
+                                        && o.request.instrument == p.instrument
+                                        && o.request.reduce_only
+                                        && o.request.side == closing_side
+                                })
+                                .map(|o| o.remaining())
+                                .sum();
+                            (p.exchange, p.instrument.clone(), p.qty.abs() - working)
+                        })
+                        .filter(|(_, _, left)| *left > Decimal::ZERO)
+                        .map(|(e, i, left)| {
+                            let signed =
+                                if st.portfolio.position(e, &i).map(|p| p.qty > Decimal::ZERO).unwrap_or(true) { left } else { -left };
+                            (e, i, signed)
+                        })
+                        .collect()
+                };
                 let mut ev = vec![];
                 for (ex, inst, q) in pos {
                     let side = if q > Decimal::ZERO { Side::Sell } else { Side::Buy };
@@ -568,16 +692,34 @@ impl Engine {
                     o.clone()
                 };
                 self.pump(vec![ExecEvent::OrderUpdate(u)], vec![]);
+                if self.cancel_after_ack.remove(&client_id) {
+                    let ev = self.cancel(&client_id);
+                    self.pump(ev, vec![]);
+                }
             }
             Internal::PlaceFailed { client_id, err } => {
+                self.cancel_after_ack.remove(&client_id);
+                let definitive = is_definitive_reject(&err);
                 let u = {
                     let st = self.state.read();
                     let Some(o) = st.orders.get(&client_id) else { return };
                     let mut u = o.clone();
-                    u.status = OrderStatus::Rejected;
-                    u.reject_reason = Some(err);
+                    if definitive {
+                        u.status = OrderStatus::Rejected;
+                        u.reject_reason = Some(err.clone());
+                    } else {
+                        // Timeout / network / 5xx: the order may be live. Keep it open and
+                        // let status polling (by client id) reconcile it.
+                        u.status = OrderStatus::New;
+                        u.reject_reason = Some(format!("placement unconfirmed: {err}"));
+                    }
                     u
                 };
+                if !definitive {
+                    self.state
+                        .write()
+                        .log(LogLevel::Error, format!("order {client_id} placement unconfirmed ({err}); reconciling via status polls"));
+                }
                 self.pump(vec![ExecEvent::OrderUpdate(u)], vec![]);
             }
             Internal::Status { client_id, vo } => {
@@ -608,7 +750,7 @@ impl Engine {
                 st.log(LogLevel::Error, format!("cancel {client_id} failed: {err}"));
             }
             Internal::Balances { exchange, res } => match res {
-                Ok(b) => self.state.write().portfolio.set_balances(b),
+                Ok(b) => self.state.write().portfolio.set_balances(exchange, b),
                 Err(e) => self.state.write().log(LogLevel::Error, format!("{exchange} balances: {e}")),
             },
         }
@@ -657,7 +799,7 @@ impl Engine {
             }
         }
         self.pump(vec![], actions);
-        if self.ticks % 4 == 0 {
+        if self.ticks.is_multiple_of(4) {
             {
                 let mut st = self.state.write();
                 let fee = st.taker_fee_bps;
@@ -692,5 +834,31 @@ impl Engine {
                 .log(LogLevel::Error, format!("session loss {} breached limit {}", net.round_dp(2), self.cfg.risk.max_session_loss));
             self.on_command(Command::SetKillSwitch(true));
         }
+    }
+}
+
+/// Did the venue definitively refuse the order (vs. a transport failure where
+/// the order might still have been accepted)?
+fn is_definitive_reject(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    if e.contains("timed out") || e.contains("timeout") || e.contains("connection") || e.contains("http 5") {
+        return false;
+    }
+    e.contains("http 4")
+        || ["bybit ", "okx ", "kraken:", "coinbase rejected", "bitget ", "kucoin ", "limit order without price", "needs"]
+            .iter()
+            .any(|p| e.starts_with(p))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reject_classification() {
+        use super::is_definitive_reject as d;
+        assert!(d("HTTP 400 Bad Request: {\"code\":-2010}"));
+        assert!(d("okx 51008: insufficient balance"));
+        assert!(!d("error sending request: operation timed out"));
+        assert!(!d("HTTP 502 Bad Gateway: "));
+        assert!(!d("error sending request: connection reset"));
     }
 }

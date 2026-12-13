@@ -9,7 +9,7 @@ edition = "2021"
 authors = ["Nate Houk <nate.houk@gmail.com>"]
 license = "MIT"
 repository = "https://github.com/natehouk/websocket"
-rust-version = "1.85"
+rust-version = "1.95" # eframe 0.38 minimum
 
 [workspace.dependencies]
 tw-core = { path = "crates/tw-core" }

@@ -3,7 +3,6 @@
 pub mod binance;
 pub mod bitfinex;
 pub mod bitget;
-pub mod bitmex;
 pub mod bitstamp;
 pub mod bybit;
 pub mod coinbase;

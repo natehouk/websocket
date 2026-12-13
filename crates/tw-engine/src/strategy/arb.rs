@@ -48,7 +48,10 @@ impl Strategy for CrossArb {
             .into_iter()
             .filter(|a| a.instrument == self.instrument)
             .find(|a| self.venues.is_empty() || (self.venues.contains(&a.buy_ex) && self.venues.contains(&a.sell_ex)));
-        let Some(a) = best else { return vec![] };
+        let Some(a) = best else {
+            self.last_seen = None; // cross gone; keep the fire count
+            return vec![];
+        };
         self.last_seen = Some(format!("{}→{} {}bps", a.buy_ex.short(), a.sell_ex.short(), a.net_bps));
         if a.net_bps < self.min_net_bps || now - self.last_fire_ms < self.cooldown_ms {
             return vec![];
@@ -64,16 +67,15 @@ impl Strategy for CrossArb {
                 "arb {} buy {} @{} sell {} @{} net {}bps",
                 self.instrument, a.buy_ex, a.buy_px, a.sell_ex, a.sell_px, a.net_bps
             )),
-            Action::Place(
+            // Both legs pass risk or neither is sent — never leg in on one side only.
+            Action::PlaceGroup(vec![
                 OrderRequest::limit(a.buy_ex, self.instrument.clone(), Side::Buy, size, a.buy_px)
                     .with_tif(TimeInForce::Ioc)
                     .with_tag(&self.id),
-            ),
-            Action::Place(
                 OrderRequest::limit(a.sell_ex, self.instrument.clone(), Side::Sell, size, a.sell_px)
                     .with_tif(TimeInForce::Ioc)
                     .with_tag(&self.id),
-            ),
+            ]),
         ]
     }
     fn on_stop(&mut self) -> Vec<Action> {

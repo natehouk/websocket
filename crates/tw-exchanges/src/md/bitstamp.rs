@@ -40,7 +40,7 @@ impl WsProtocol for Bitstamp {
         let v: Value = serde_json::from_str(text)?;
         let ev = v["event"].as_str().unwrap_or_default();
         if ev == "bts:request_reconnect" {
-            anyhow::bail!("server requested reconnect");
+            return Err(crate::ws::ReconnectRequested("bitstamp bts:request_reconnect".into()).into());
         }
         let ch = v["channel"].as_str().unwrap_or_default();
         let d = &v["data"];

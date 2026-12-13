@@ -74,6 +74,8 @@ pub struct App {
     pub filtering: bool,
     pub quit: bool,
     pub fps: f64,
+    /// Client id of the row highlighted on the Orders tab at the last draw.
+    pub selected_order: Option<String>,
 }
 
 impl App {
@@ -90,6 +92,7 @@ impl App {
             filtering: false,
             quit: false,
             fps: 0.0,
+            selected_order: None,
         }
     }
 
@@ -157,8 +160,7 @@ impl App {
     }
 
     fn selected_order_id(&self) -> Option<String> {
-        let st = self.h.state.read();
-        ui::orders_sorted(&st).get(self.sel[3]).map(|o| o.client_id.clone())
+        self.selected_order.clone()
     }
 
     fn handle_ticket_key(&mut self, k: KeyEvent) {
@@ -220,6 +222,15 @@ impl App {
                     t.error = Some("enter a quantity".into());
                     return;
                 };
+                if t.smart && t.order_type == OrderType::PostOnly {
+                    // Smart routing sends IOC taker legs; it cannot rest post-only.
+                    t.error = Some("post-only can't be smart-routed".into());
+                    return;
+                }
+                if t.smart && t.order_type == OrderType::Limit && price.is_none() {
+                    t.error = Some("enter a limit price".into());
+                    return;
+                }
                 if t.smart {
                     self.h.send(Command::SmartOrder {
                         instrument: t.instrument.clone(),

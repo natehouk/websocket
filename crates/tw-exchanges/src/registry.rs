@@ -20,8 +20,8 @@ pub fn ensure_crypto_provider() {
 pub fn supports_kind(ex: ExchangeId, kind: InstrumentKind) -> bool {
     use ExchangeId::*;
     match kind {
-        InstrumentKind::Spot => !matches!(ex, BinanceUsdm | Hyperliquid | Bitmex | Deribit),
-        InstrumentKind::Perp => matches!(ex, BinanceUsdm | Bybit | Okx | Bitget | CryptoCom | Deribit | Hyperliquid | Bitmex),
+        InstrumentKind::Spot => !matches!(ex, BinanceUsdm | Hyperliquid | Deribit),
+        InstrumentKind::Perp => matches!(ex, BinanceUsdm | Bybit | Okx | Bitget | CryptoCom | Deribit | Hyperliquid),
     }
 }
 
@@ -47,7 +47,10 @@ pub fn market_data_protocols(
     }
     match ex {
         ExchangeId::Binance => spawn!(md::binance::Binance::spot(&spot)),
-        ExchangeId::BinanceUsdm => spawn!(md::binance::Binance::usdm(&perp)),
+        ExchangeId::BinanceUsdm => {
+            spawn!(md::binance::Binance::usdm(&perp, md::binance::UsdmRoute::Public));
+            spawn!(md::binance::Binance::usdm(&perp, md::binance::UsdmRoute::Market));
+        }
         ExchangeId::Coinbase => spawn!(md::coinbase::Coinbase::new(&spot)),
         ExchangeId::Kraken => spawn!(md::kraken::Kraken::new(&spot)),
         ExchangeId::Bitstamp => spawn!(md::bitstamp::Bitstamp::new(&spot)),
@@ -60,7 +63,11 @@ pub fn market_data_protocols(
             }
         }
         ExchangeId::Okx => spawn!(md::okx::Okx::new(&all)),
-        ExchangeId::Bitfinex => spawn!(md::bitfinex::Bitfinex::new(&spot)),
+        ExchangeId::Bitfinex => {
+            for chunk in spot.chunks(8) {
+                spawn!(md::bitfinex::Bitfinex::new(chunk));
+            }
+        }
         ExchangeId::Kucoin => spawn!(md::kucoin::Kucoin::new(&spot)),
         ExchangeId::Gateio => spawn!(md::gateio::Gateio::new(&spot)),
         ExchangeId::Gemini => spawn!(md::gemini::Gemini::new(&spot)),
@@ -69,7 +76,6 @@ pub fn market_data_protocols(
         ExchangeId::CryptoCom => spawn!(md::cryptocom::CryptoCom::new(&all)),
         ExchangeId::Deribit => spawn!(md::deribit::Deribit::new(&perp)),
         ExchangeId::Hyperliquid => spawn!(md::hyperliquid::Hyperliquid::new(&perp)),
-        ExchangeId::Bitmex => spawn!(md::bitmex::Bitmex::new(&perp)),
     }
     h
 }
@@ -80,10 +86,20 @@ pub fn supports_execution(ex: ExchangeId) -> bool {
     matches!(ex, Binance | BinanceUsdm | Bybit | Okx | Kraken | Coinbase | Bitget | Kucoin)
 }
 
+/// Venues whose execution client can target a test environment.
+pub fn has_testnet(ex: ExchangeId) -> bool {
+    matches!(ex, ExchangeId::Binance | ExchangeId::BinanceUsdm | ExchangeId::Bybit | ExchangeId::Okx)
+}
+
 /// Build a live execution client when the venue supports it and credentials exist.
 /// `testnet` routes Binance/Bybit to their testnets and OKX to demo trading.
 pub fn execution_client(ex: ExchangeId, creds: Credentials, testnet: bool) -> Option<Arc<dyn ExecutionClient>> {
     ensure_crypto_provider();
+    // These venues have no test environment wired up: never let a "testnet"
+    // session send their orders to production.
+    if testnet && !has_testnet(ex) {
+        return None;
+    }
     Some(match ex {
         ExchangeId::Binance => Arc::new(exec::binance::BinanceExec::new(creds, false, testnet)),
         ExchangeId::BinanceUsdm => Arc::new(exec::binance::BinanceExec::new(creds, true, testnet)),
@@ -95,4 +111,21 @@ pub fn execution_client(ex: ExchangeId, creds: Credentials, testnet: bool) -> Op
         ExchangeId::Kucoin => Arc::new(exec::kucoin::KucoinExec::new(creds)),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn testnet_never_reaches_production_only_venues() {
+        let c = || Credentials { api_key: "k".into(), api_secret: "c2VjcmV0".into(), passphrase: Some("p".into()) };
+        for ex in [ExchangeId::Coinbase, ExchangeId::Kraken, ExchangeId::Bitget, ExchangeId::Kucoin] {
+            assert!(execution_client(ex, c(), true).is_none(), "{ex}");
+            assert!(execution_client(ex, c(), false).is_some(), "{ex}");
+        }
+        for ex in [ExchangeId::Binance, ExchangeId::BinanceUsdm, ExchangeId::Bybit, ExchangeId::Okx] {
+            assert!(execution_client(ex, c(), true).is_some(), "{ex}");
+        }
+    }
 }

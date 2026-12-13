@@ -13,6 +13,8 @@ pub struct Twap {
     start_ms: Option<i64>,
     sent: u32,
     filled: Decimal,
+    /// Orders whose fills are already counted (terminal updates can repeat).
+    counted: std::collections::HashSet<String>,
 }
 
 impl Twap {
@@ -39,6 +41,7 @@ impl Twap {
             start_ms: None,
             sent: 0,
             filled: Decimal::ZERO,
+            counted: Default::default(),
         }
     }
 }
@@ -71,12 +74,15 @@ impl Strategy for Twap {
             Side::Sell => md.bid(),
         };
         let Some(t) = touch else { return vec![] };
-        let lim = tick_round(match self.side {
-            Side::Buy => t * (Decimal::ONE + bps(self.limit_bps)),
-            Side::Sell => t * (Decimal::ONE - bps(self.limit_bps)),
-        });
+        // Round toward the touch so rounding never loosens the slippage cap.
+        let lim = match self.side {
+            Side::Buy => tick_round_toward(t * (Decimal::ONE + bps(self.limit_bps)), false),
+            Side::Sell => tick_round_toward(t * (Decimal::ONE - bps(self.limit_bps)), true),
+        };
+        // Slices still working count against what is left to send.
+        let working: Decimal = st.open_orders().filter(|o| o.request.tag == self.id).map(|o| o.remaining()).sum();
         let remaining_slices = Decimal::from(self.slices - self.sent);
-        let qty = ((self.total - self.filled) / remaining_slices).round_dp(8);
+        let qty = ((self.total - self.filled - working) / remaining_slices).round_dp(8);
         self.sent += 1;
         if qty <= Decimal::ZERO {
             return vec![];
@@ -86,7 +92,7 @@ impl Strategy for Twap {
         )]
     }
     fn on_order(&mut self, _st: &EngineState, o: &Order) -> Vec<Action> {
-        if o.status.is_terminal() {
+        if o.status.is_terminal() && self.counted.insert(o.client_id.clone()) {
             self.filled += o.filled_qty;
         }
         vec![]

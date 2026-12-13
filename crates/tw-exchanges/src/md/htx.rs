@@ -32,7 +32,7 @@ impl WsProtocol for Htx {
             .natives()
             .iter()
             .flat_map(|s| {
-                [format!("market.{s}.depth.step0"), format!("market.{s}.trade.detail"), format!("market.{s}.detail.merged")]
+                [format!("market.{s}.depth.step0"), format!("market.{s}.trade.detail"), format!("market.{s}.ticker")]
                     .map(|ch| json!({"sub":ch,"id":ch}).to_string())
             })
             .collect()
@@ -75,7 +75,7 @@ impl WsProtocol for Htx {
                     id: d.get("tradeId").map(str_of),
                 }));
             }
-        } else if ch.ends_with(".detail.merged") {
+        } else if ch.ends_with(".ticker") {
             let last = dec_opt(t.get("close"));
             let open = dec_opt(t.get("open"));
             let pct = match (last, open) {
@@ -86,8 +86,8 @@ impl WsProtocol for Htx {
                 ex,
                 &inst,
                 Ticker {
-                    bid: dec_opt(t["bid"].get(0)),
-                    ask: dec_opt(t["ask"].get(0)),
+                    bid: dec_opt(t.get("bid")),
+                    ask: dec_opt(t.get("ask")),
                     last,
                     volume_24h: dec_opt(t.get("amount")),
                     change_24h_pct: pct,
@@ -122,7 +122,7 @@ mod tests {
             &[
                 r#"{"ch":"market.btcusdt.depth.step0","ts":1630983549503,"tick":{"bids":[[52690.69,0.36281]],"asks":[[52690.7,2.083]],"version":137107435,"ts":1630983549500}}"#,
                 r#"{"ch":"market.btcusdt.trade.detail","ts":1630994963175,"tick":{"id":137005445109,"ts":1630994963173,"data":[{"id":1.37005445109359e26,"ts":1630994963173,"tradeId":102523573486,"amount":0.006754,"price":52648.62,"direction":"buy"}]}}"#,
-                r#"{"ch":"market.btcusdt.detail.merged","ts":1630994963175,"tick":{"open":50000,"close":52500,"high":53000,"low":49000,"amount":1000,"bid":[52500,1],"ask":[52501,2]}}"#,
+                r#"{"ch":"market.btcusdt.ticker","ts":1630994963175,"tick":{"open":50000,"high":53000,"low":49000,"close":52500,"amount":1000,"vol":1,"count":1,"bid":52500,"bidSize":1,"ask":52501,"askSize":2,"lastPrice":52500,"lastSize":0.1}}"#,
             ],
         );
         assert_eq!(books(&ev)[0].bids[0].price, dec!(52690.69));

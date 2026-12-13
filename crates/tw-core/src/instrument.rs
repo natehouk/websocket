@@ -23,11 +23,10 @@ pub enum ExchangeId {
     CryptoCom,
     Deribit,
     Hyperliquid,
-    Bitmex,
 }
 
 impl ExchangeId {
-    pub const ALL: [ExchangeId; 17] = [
+    pub const ALL: [ExchangeId; 16] = [
         ExchangeId::Binance,
         ExchangeId::BinanceUsdm,
         ExchangeId::Coinbase,
@@ -44,7 +43,6 @@ impl ExchangeId {
         ExchangeId::CryptoCom,
         ExchangeId::Deribit,
         ExchangeId::Hyperliquid,
-        ExchangeId::Bitmex,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -65,7 +63,6 @@ impl ExchangeId {
             ExchangeId::CryptoCom => "crypto_com",
             ExchangeId::Deribit => "deribit",
             ExchangeId::Hyperliquid => "hyperliquid",
-            ExchangeId::Bitmex => "bitmex",
         }
     }
 
@@ -87,7 +84,6 @@ impl ExchangeId {
             ExchangeId::CryptoCom => "Crypto.com",
             ExchangeId::Deribit => "Deribit",
             ExchangeId::Hyperliquid => "Hyperliquid",
-            ExchangeId::Bitmex => "BitMEX",
         }
     }
 
@@ -110,7 +106,6 @@ impl ExchangeId {
             ExchangeId::CryptoCom => "CDC",
             ExchangeId::Deribit => "DRB",
             ExchangeId::Hyperliquid => "HL",
-            ExchangeId::Bitmex => "BMX",
         }
     }
 }

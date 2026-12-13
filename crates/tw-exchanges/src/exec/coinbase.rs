@@ -85,10 +85,11 @@ impl CoinbaseExec {
 
 fn status(s: &str) -> OrderStatus {
     match s {
-        "PENDING" | "QUEUED" => OrderStatus::PendingNew,
-        "OPEN" => OrderStatus::New,
+        // Acknowledged by Coinbase: keep polling it like any open order.
+        "PENDING" | "QUEUED" | "OPEN" => OrderStatus::New,
         "FILLED" => OrderStatus::Filled,
-        "CANCELLED" | "CANCEL_QUEUED" => OrderStatus::Canceled,
+        "CANCEL_QUEUED" => OrderStatus::PendingCancel,
+        "CANCELLED" => OrderStatus::Canceled,
         "EXPIRED" => OrderStatus::Expired,
         "FAILED" => OrderStatus::Rejected,
         _ => OrderStatus::New,

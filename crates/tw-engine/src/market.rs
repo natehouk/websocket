@@ -5,6 +5,15 @@ use std::collections::{BTreeMap, VecDeque};
 use tw_core::{ConnectionStatus, ExchangeId, Instrument, MarketEvent, OrderBook, Ticker, Trade};
 
 pub type MarketKey = (ExchangeId, Instrument);
+
+/// Levels to keep per side. Kraken's book feed is depth-limited (25) and expects
+/// clients to drop levels pushed out of range; others keep a deep book.
+fn venue_depth(ex: ExchangeId) -> usize {
+    match ex {
+        ExchangeId::Kraken => 25,
+        _ => 500,
+    }
+}
 /// Best price and the venue showing it.
 pub type VenueQuote = Option<(ExchangeId, Decimal)>;
 
@@ -113,6 +122,16 @@ impl MarketState {
             }
             v.status = *status;
             v.detail = detail.clone();
+            if matches!(status, ConnectionStatus::Reconnecting | ConnectionStatus::Disconnected | ConnectionStatus::Error) {
+                // Stale quotes must not be traded against: drop books and quotes until fresh data arrives.
+                for ((e, _), md) in self.markets.iter_mut() {
+                    if *e == ex {
+                        md.book.clear();
+                        md.ticker.bid = None;
+                        md.ticker.ask = None;
+                    }
+                }
+            }
             return;
         }
         v.msgs += 1;
@@ -146,7 +165,7 @@ impl MarketState {
         match ev {
             MarketEvent::Book { update, .. } => {
                 md.book.apply(update);
-                md.book.truncate(200);
+                md.book.truncate(venue_depth(ex));
             }
             MarketEvent::Trade(t) => {
                 md.volume_session += t.qty;
@@ -301,5 +320,9 @@ mod tests {
         assert!(arbs[0].net_bps < arbs[0].gross_bps);
         assert_eq!(s.venues[&ExchangeId::Binance].status, ConnectionStatus::Connected);
         assert_eq!(s.get(ExchangeId::Okx, &i).unwrap().mids.len(), 1);
+        // disconnect invalidates executable quotes
+        s.apply(&MarketEvent::Status { exchange: ExchangeId::Okx, status: ConnectionStatus::Reconnecting, detail: String::new() });
+        assert!(s.get(ExchangeId::Okx, &i).unwrap().bid().is_none());
+        assert!(s.arbs(dec!(0)).is_empty());
     }
 }

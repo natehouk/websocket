@@ -61,7 +61,8 @@ impl WsProtocol for Coinbase {
                             instrument: inst,
                             price: dec(&t["price"])?,
                             qty: dec(&t["size"])?,
-                            side: t["side"].as_str().and_then(side_from),
+                            // Coinbase reports the maker side; we store the aggressor.
+                            side: t["side"].as_str().and_then(side_from).map(|s| s.opposite()),
                             ts_ms: ts_ms(t.get("time")),
                             id: t.get("trade_id").map(str_of),
                         }));
@@ -115,6 +116,7 @@ mod tests {
         assert_eq!(b.kind, BookUpdateKind::Snapshot);
         assert_eq!(b.asks[0].price, dec!(21921.74));
         assert_eq!(trades(&ev)[0].qty, dec!(0.3));
+        assert_eq!(trades(&ev)[0].side, Some(tw_core::Side::Sell)); // maker BUY -> aggressor sold
         assert_eq!(tickers(&ev)[0].ask, Some(dec!(21932.99)));
     }
 }

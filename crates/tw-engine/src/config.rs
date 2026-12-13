@@ -89,7 +89,6 @@ impl Default for Config {
                 m(ExchangeId::BinanceUsdm, &perps),
                 m(ExchangeId::Hyperliquid, &vec![Instrument::perp("BTC", "USD"), Instrument::perp("ETH", "USD")]),
                 m(ExchangeId::Deribit, &vec![Instrument::perp("BTC", "USD"), Instrument::perp("ETH", "USD")]),
-                m(ExchangeId::Bitmex, &vec![Instrument::perp("BTC", "USD")]),
             ],
             risk: RiskLimits::default(),
             paper: PaperConfig::default(),
@@ -117,6 +116,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.paper.fill_ratio < Decimal::ZERO || self.paper.fill_ratio > Decimal::ONE {
+            anyhow::bail!("paper.fill_ratio must be between 0 and 1 (got {})", self.paper.fill_ratio);
+        }
         for m in &self.markets {
             for i in &m.instruments {
                 if !tw_exchanges::supports_kind(m.exchange, i.kind) {

@@ -9,17 +9,26 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tw_core::Side;
 
+/// USD-M futures streams are split across routed paths: depth on `/public`,
+/// aggTrades and tickers on `/market` (unrouted connections only get `/public`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsdmRoute {
+    Public,
+    Market,
+}
+
 pub struct Binance {
     futures: bool,
+    route: Option<UsdmRoute>,
     syms: SymbolMap,
 }
 
 impl Binance {
     pub fn spot(instruments: &[Instrument]) -> Self {
-        Self { futures: false, syms: SymbolMap::new(instruments, |i| i.lower_concat()) }
+        Self { futures: false, route: None, syms: SymbolMap::new(instruments, |i| i.lower_concat()) }
     }
-    pub fn usdm(instruments: &[Instrument]) -> Self {
-        Self { futures: true, syms: SymbolMap::new(instruments, |i| i.lower_concat()) }
+    pub fn usdm(instruments: &[Instrument], route: UsdmRoute) -> Self {
+        Self { futures: true, route: Some(route), syms: SymbolMap::new(instruments, |i| i.lower_concat()) }
     }
     fn ex(&self) -> ExchangeId {
         if self.futures {
@@ -35,15 +44,29 @@ impl WsProtocol for Binance {
     fn exchange(&self) -> ExchangeId {
         self.ex()
     }
+    fn label(&self) -> String {
+        match self.route {
+            None => "binance spot".into(),
+            Some(UsdmRoute::Public) => "binance usd-m public".into(),
+            Some(UsdmRoute::Market) => "binance usd-m market".into(),
+        }
+    }
     async fn url(&mut self) -> Result<String> {
-        let trade = if self.futures { "aggTrade" } else { "trade" };
         let streams: Vec<String> = self
             .syms
             .natives()
             .iter()
-            .flat_map(|s| [format!("{s}@depth20@100ms"), format!("{s}@{trade}"), format!("{s}@ticker")])
+            .flat_map(|s| match self.route {
+                None => vec![format!("{s}@depth20@100ms"), format!("{s}@trade"), format!("{s}@ticker")],
+                Some(UsdmRoute::Public) => vec![format!("{s}@depth20@100ms")],
+                Some(UsdmRoute::Market) => vec![format!("{s}@aggTrade"), format!("{s}@ticker")],
+            })
             .collect();
-        let host = if self.futures { "wss://fstream.binance.com" } else { "wss://stream.binance.com:9443" };
+        let host = match self.route {
+            None => "wss://stream.binance.com:9443",
+            Some(UsdmRoute::Public) => "wss://fstream.binance.com/public",
+            Some(UsdmRoute::Market) => "wss://fstream.binance.com/market",
+        };
         Ok(format!("{host}/stream?streams={}", streams.join("/")))
     }
     fn subscriptions(&mut self) -> Vec<String> {
@@ -116,9 +139,18 @@ mod tests {
         assert_eq!(tickers(&ev)[0].change_24h_pct, Some(dec!(1.5)));
     }
 
+    #[tokio::test]
+    async fn futures_routes() {
+        let i = [Instrument::perp("ETH", "USDT")];
+        let public = Binance::usdm(&i, UsdmRoute::Public).url().await.unwrap();
+        assert_eq!(public, "wss://fstream.binance.com/public/stream?streams=ethusdt@depth20@100ms");
+        let market = Binance::usdm(&i, UsdmRoute::Market).url().await.unwrap();
+        assert_eq!(market, "wss://fstream.binance.com/market/stream?streams=ethusdt@aggTrade/ethusdt@ticker");
+    }
+
     #[test]
     fn futures_depth() {
-        let mut p = Binance::usdm(&[Instrument::perp("ETH", "USDT")]);
+        let mut p = Binance::usdm(&[Instrument::perp("ETH", "USDT")], UsdmRoute::Public);
         let ev = feed(
             &mut p,
             &[

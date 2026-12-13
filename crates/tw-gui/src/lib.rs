@@ -328,16 +328,24 @@ impl TradewindApp {
         ui.checkbox(&mut t.smart, "Smart-route across all venues");
         let q = Decimal::from_str(t.qty.trim()).ok().filter(|q| *q > Decimal::ZERO);
         let p = Decimal::from_str(t.price.trim()).ok().filter(|p| *p > Decimal::ZERO);
-        let ref_px = p.or(md.and_then(|m| m.mid()));
-        if let (Some(q), Some(r)) = (q, ref_px) {
-            ui.label(RichText::new(format!("notional ≈ {}", fm(q * r))).color(DIM));
+        // Market orders are valued at mid, not at a stale limit price left in the field.
+        let ref_px = if t.order_type == OrderType::Market { None } else { p }.or(md.and_then(|m| m.mid()));
+        if let Some(n) = q.zip(ref_px).and_then(|(q, r)| q.checked_mul(r)) {
+            ui.label(RichText::new(format!("notional ≈ {}", fm(n))).color(DIM));
         }
-        let live = st.is_live(ex);
+        let live = if t.smart { st.mode == Mode::Live } else { st.is_live(ex) };
         let label = format!("{} {}{}", t.side, if live { "LIVE" } else { "paper" }, if t.smart { " · SOR" } else { "" });
         let btn = egui::Button::new(RichText::new(label).strong().color(Color32::BLACK)).fill(if t.side == Side::Buy { UP } else { DOWN });
         if ui.add_sized([ui.available_width(), 28.0], btn).clicked() {
             match q {
                 None => t.msg = Some("enter a quantity".into()),
+                Some(_) if t.smart && t.order_type == OrderType::PostOnly => {
+                    // Smart routing sends IOC taker legs; it cannot rest post-only.
+                    t.msg = Some("post-only can't be smart-routed".into());
+                }
+                Some(_) if t.smart && t.order_type == OrderType::Limit && p.is_none() => {
+                    t.msg = Some("enter a limit price".into());
+                }
                 Some(q) => {
                     if t.smart {
                         self.h.send(Command::SmartOrder {

@@ -15,10 +15,11 @@ impl std::fmt::Debug for Credentials {
 }
 
 fn mask(s: &str) -> String {
-    if s.len() <= 6 {
+    let c: Vec<char> = s.chars().collect();
+    if c.len() <= 6 {
         "***".into()
     } else {
-        format!("{}***{}", &s[..3], &s[s.len() - 3..])
+        format!("{}***{}", c[..3].iter().collect::<String>(), c[c.len() - 3..].iter().collect::<String>())
     }
 }
 

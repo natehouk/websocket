@@ -22,6 +22,17 @@ async fn settle() {
     tokio::time::sleep(Duration::from_millis(150)).await;
 }
 
+/// Wait (up to 3 s) until the engine state satisfies `cond`.
+async fn wait_for(h: &tw_engine::EngineHandle, what: &str, cond: impl Fn(&tw_engine::EngineState) -> bool) {
+    for _ in 0..300 {
+        if cond(&h.state.read()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
 #[tokio::test]
 async fn paper_order_round_trip() {
     let mut cfg = Config::default();
@@ -33,7 +44,7 @@ async fn paper_order_round_trip() {
     settle().await;
     let i = Instrument::spot("BTC", "USDT");
     h.send(Command::Place(OrderRequest::market(ExchangeId::Binance, i.clone(), Side::Buy, dec!(1))));
-    settle().await;
+    wait_for(&h, "first fill", |st| st.portfolio.position(ExchangeId::Binance, &i).is_some()).await;
     {
         let st = h.state.read();
         let p = st.portfolio.position(ExchangeId::Binance, &i).unwrap();
@@ -60,7 +71,7 @@ async fn paper_order_round_trip() {
     settle().await;
     assert!(h.state.read().logs.iter().any(|l| l.msg.contains("kill switch engaged")));
     h.shutdown();
-    let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+    tokio::time::timeout(Duration::from_secs(3), task).await.expect("engine shut down in time").expect("engine task ok");
 }
 
 #[tokio::test]
@@ -106,5 +117,5 @@ async fn smart_order_and_arb_strategy() {
     settle().await;
     assert!(h.state.read().portfolio.positions.values().all(|p| p.qty.is_zero()));
     h.shutdown();
-    let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+    tokio::time::timeout(Duration::from_secs(3), task).await.expect("engine shut down in time").expect("engine task ok");
 }

@@ -25,7 +25,7 @@ impl Journal {
         serde_json::to_writer(&mut self.w, &line)?;
         self.w.write_all(b"\n")?;
         self.lines += 1;
-        if self.lines % 64 == 0 {
+        if self.lines.is_multiple_of(64) {
             self.w.flush()?;
         }
         Ok(())

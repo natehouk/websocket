@@ -94,7 +94,10 @@ pub(crate) async fn json_or_err(resp: reqwest::Response) -> Result<Value> {
 }
 
 fn truncate(s: &str, n: usize) -> &str {
-    &s[..s.len().min(n)]
+    match s.char_indices().nth(n) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
 }
 
 pub(crate) fn fmt_dec(d: Decimal) -> String {
@@ -132,6 +135,12 @@ mod tests {
         // RFC 4231 test case 2
         let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
         assert_eq!(hex::encode(mac), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    }
+
+    #[test]
+    fn truncate_respects_char_boundaries() {
+        assert_eq!(truncate("héllo", 2), "hé");
+        assert_eq!(truncate("abc", 10), "abc");
     }
 
     #[test]

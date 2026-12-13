@@ -15,11 +15,13 @@ pub struct PaperExchange {
     pub cfg: PaperConfig,
     resting: Vec<Order>,
     seq: u64,
+    /// Last crossing level (price, qty) each resting order filled against.
+    book_consumed: std::collections::HashMap<String, (Decimal, Decimal)>,
 }
 
 impl PaperExchange {
     pub fn new(cfg: PaperConfig) -> Self {
-        Self { cfg, resting: vec![], seq: 0 }
+        Self { cfg, resting: vec![], seq: 0, book_consumed: Default::default() }
     }
 
     pub fn resting(&self) -> &[Order] {
@@ -97,6 +99,9 @@ impl PaperExchange {
             (Some(p), Some(o)) => (r.side == Side::Buy && p >= o) || (r.side == Side::Sell && p <= o),
             _ => false,
         };
+        if r.order_type == OrderType::PostOnly && r.tif != TimeInForce::Gtc {
+            return vec![Self::update(order, OrderStatus::Rejected, Some("post-only needs GTC".into()))];
+        }
         let mut out = vec![Self::update(order, OrderStatus::New, None)];
         match r.order_type {
             OrderType::PostOnly if crosses => {
@@ -162,9 +167,11 @@ impl PaperExchange {
             let mut fill_qty = Decimal::ZERO;
             match ev {
                 MarketEvent::Trade(t) if t.exchange == r.exchange && t.instrument == r.instrument => {
+                    // Through our price fills; at our price only when the aggressor hit
+                    // our side (a buy-aggressor print at our bid didn't trade with us).
                     let through = match r.side {
-                        Side::Buy => t.price <= px,
-                        Side::Sell => t.price >= px,
+                        Side::Buy => t.price < px || (t.price == px && t.side != Some(Side::Buy)),
+                        Side::Sell => t.price > px || (t.price == px && t.side != Some(Side::Sell)),
                     };
                     if through {
                         fill_qty = (t.qty * self.cfg.fill_ratio).min(o.remaining());
@@ -178,8 +185,11 @@ impl PaperExchange {
                                 Side::Buy => l.price < px,
                                 Side::Sell => l.price > px,
                             };
-                            if through {
+                            // Consume a given crossing level once, not again on every
+                            // unrelated book update that leaves it unchanged.
+                            if through && self.book_consumed.get(&o.client_id) != Some(&(l.price, l.qty)) {
                                 fill_qty = l.qty.min(o.remaining());
+                                self.book_consumed.insert(o.client_id.clone(), (l.price, l.qty));
                             }
                         }
                     }
@@ -198,6 +208,9 @@ impl PaperExchange {
             }
         }
         self.resting = keep;
+        for id in done {
+            self.book_consumed.remove(&id);
+        }
         out
     }
 }
@@ -262,6 +275,17 @@ mod tests {
             ts_ms: 0,
             id: None,
         });
+        // a buy-aggressor print at our bid price does not fill our resting buy
+        let lifted = MarketEvent::Trade(Trade {
+            exchange: ExchangeId::Binance,
+            instrument: Instrument::spot("BTC", "USDT"),
+            price: dec!(100),
+            qty: dec!(0.5),
+            side: Some(Side::Buy),
+            ts_ms: 0,
+            id: None,
+        });
+        assert!(fills(&p.on_market(&lifted, &m)).is_empty());
         let ev = p.on_market(&t, &m);
         assert_eq!(fills(&ev)[0].qty, dec!(0.5));
         assert_eq!(fills(&ev)[0].liquidity, Liquidity::Maker);

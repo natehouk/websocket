@@ -100,10 +100,15 @@ impl Strategy for EmaCross {
         let Some(mid) = st.market.get(self.exchange, &self.instrument).and_then(|m| m.mid()) else { return vec![] };
         self.last_sample_ms = now;
         let sig = self.update(mid.to_f64().unwrap_or(0.0));
-        if sig == 0 || sig == self.signal {
+        if sig == 0 {
             return vec![];
         }
+        let changed = sig != self.signal;
         self.signal = sig;
+        // Wait for working orders to resolve before re-targeting (no double sends).
+        if st.open_orders().any(|o| o.request.tag == self.id) {
+            return vec![];
+        }
         let target = match sig {
             1 => self.size,
             _ if self.allow_short => -self.size,
@@ -115,8 +120,10 @@ impl Strategy for EmaCross {
             return vec![];
         }
         let side = if diff > Decimal::ZERO { Side::Buy } else { Side::Sell };
+        // Re-evaluated every sample, so a rejected or partial order is retried.
+        let why = if changed { "signal" } else { "reconcile" };
         vec![
-            Action::Log(format!("{} signal {} → target {target}", self.id, if sig > 0 { "up" } else { "down" })),
+            Action::Log(format!("{} {why} {} → target {target}", self.id, if sig > 0 { "up" } else { "down" })),
             Action::Place(OrderRequest::market(self.exchange, self.instrument.clone(), side, diff.abs()).with_tag(&self.id)),
         ]
     }

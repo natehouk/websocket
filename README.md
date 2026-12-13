@@ -2,7 +2,7 @@
 
 A multi-venue crypto **trading engine and market monitor** written in Rust, with a terminal UI (ratatui) and a native desktop GUI (egui), built for macOS.
 
-It streams normalized order books, trades and tickers from **17 exchanges**, keeps an exact-decimal L2 book per market, shows cross-venue prices and arbitrage in real time, and trades through one order-management system: a realistic **paper exchange** by default, or signed REST clients on **8 venues** when you opt in to live trading.
+It streams normalized order books, trades and tickers from **16 exchanges**, keeps an exact-decimal L2 book per market, shows cross-venue prices and arbitrage in real time, and trades through one order-management system: a realistic **paper exchange** by default, or signed REST clients on **8 venues** when you opt in to live trading.
 
 > **Safety first.** Tradewind starts in **paper mode**. Real orders need `mode = "live"` in the config **and** `--live` on the command line **and** API keys in the environment, and you then have to type `LIVE` to confirm. Every order, manual or from a strategy, passes pre-trade risk checks. A kill switch and a session-loss limit stop everything.
 
@@ -27,15 +27,17 @@ It streams normalized order books, trades and tickers from **17 exchanges**, kee
 ## Features
 
 **Market monitor**
-- Live L2 books, trades and 24h tickers from 17 venues, normalized to one model (`BTC/USDT`, `ETH/USDT:PERP`)
+- Live L2 books, trades and 24h tickers from 16 venues, normalized to one model (`BTC/USDT`, `ETH/USDT:PERP`)
 - Exact `Decimal` prices and sizes end to end; no float drift in books, fills or PnL
 - Consolidated top of book (NBBO) per instrument, crossed-market detection, and a ranked table of cross-venue arbitrage opportunities net of fees
 - Depth ladder, cumulative depth chart, mid-price chart, trade tape, microprice, book imbalance and liquidity within ±10 bps
 - Per-venue health: connection state, messages/s, reconnects, feed latency; automatic reconnect with exponential backoff and stale-feed detection
+- Sizes normalized to base units everywhere (OKX swap contracts and Deribit inverse USD sizes are converted), and a venue's quotes are dropped the moment it disconnects so nothing trades against a stale book
 
 **Trading engine**
 - Order management with full lifecycle (pending → new → partial → filled / canceled / rejected)
 - **Paper exchange** that matches against the live books: market orders sweep real depth, resting orders fill when prints trade through them or the book moves through them, post-only and FOK rules apply, and maker/taker fees are configurable
+- **Pre-trade risk counts working orders**: position limits assume every working order on that side fills, reduce-only orders can never flip a position, market orders are valued across the depth they'd sweep, and the session-loss limit blocks new risk before the kill switch trips
 - **Live execution** (signed REST) on Binance, Binance USD-M, Coinbase, Kraken, Bybit, OKX, Bitget and KuCoin, with fills reconciled by polling order status
 - **Pre-trade risk**: max order notional, max position notional, open-order cap, price band from mid, order-rate limit, reduce-only enforcement, kill switch, and a session-loss limit that trips the kill switch
 - **Smart order router** that splits a parent order across venues by best price after fees (IOC legs)
@@ -54,7 +56,7 @@ It streams normalized order books, trades and tickers from **17 exchanges**, kee
 | Venue | Spot | Perps | Market data | Live execution |
 |---|:-:|:-:|---|:-:|
 | Binance | ✓ | | depth20@100ms, trades, 24h ticker | ✓ |
-| Binance USD-M | | ✓ | depth20@100ms, aggTrades, 24h ticker | ✓ |
+| Binance USD-M | | ✓ | depth20@100ms (`/public`), aggTrades + 24h ticker (`/market`) | ✓ |
 | Coinbase | ✓ | | level2, market_trades, ticker | ✓ (CDP keys: ES256 or Ed25519) |
 | Kraken | ✓ | | WS v2 book/25, trade, ticker | ✓ |
 | Bitstamp | ✓ | | order_book (top 100), live_trades | paper |
@@ -69,17 +71,16 @@ It streams normalized order books, trades and tickers from **17 exchanges**, kee
 | Crypto.com | ✓ | ✓ | book.10, trade, ticker | paper |
 | Deribit | | ✓ | book 20@100ms, trades, ticker | paper |
 | Hyperliquid | | ✓ | l2Book, trades, activeAssetCtx | paper |
-| BitMEX | | ✓ | orderBook10, trade, instrument | paper |
 
-"Paper" means market data is live but orders go to the simulated exchange. Run `tradewind exchanges` for the same list.
+"Paper" means market data is live but orders go to the simulated exchange. Run `tradewind exchanges` for the same list. BitMEX was dropped: it closed on 23 Sept 2026.
 
 ## Quick start
 
 ```sh
-# Rust 1.85+ (https://rustup.rs)
+# Rust 1.95+ (https://rustup.rs)
 git clone https://github.com/natehouk/websocket.git
 cd websocket
-cargo run --release              # terminal UI, paper mode, default markets on all 17 venues
+cargo run --release              # terminal UI, paper mode, default markets on all 16 venues
 cargo run --release -- gui       # desktop GUI
 ```
 
@@ -107,11 +108,11 @@ Launching `Tradewind.app` from Finder opens the GUI. The bundled `tradewind` bin
 
 ## Configuration
 
-Tradewind reads `--config <file>`, then `~/.config/tradewind/config.toml`, then falls back to built-in defaults (BTC, ETH and SOL across all 17 venues). `tradewind init-config` writes a fully commented example; [`config/example.toml`](config/example.toml) is the same file.
+Tradewind reads `--config <file>`, then `~/.config/tradewind/config.toml`, then falls back to built-in defaults (BTC, ETH and SOL across all 16 venues). `tradewind init-config` writes a fully commented example; [`config/example.toml`](config/example.toml) is the same file.
 
 ```toml
 mode = "paper"             # or "live" (needs --live too)
-testnet = false            # Binance/Bybit testnets, OKX demo trading
+testnet = false            # Binance/Bybit testnets, OKX demo trading; other venues can't trade in testnet sessions
 taker_fee_bps = 10         # used by arbitrage math and the router
 
 [risk]
@@ -160,7 +161,7 @@ Optional keys: `journal_dir` (order and fill journal), `record_path` (market-dat
    | `TW_<VENUE>_API_SECRET` | Coinbase: the CDP private key (EC PEM or base64 Ed25519); `\n` escapes are fine |
    | `TW_<VENUE>_PASSPHRASE` | required for OKX, KuCoin and Bitget |
 
-3. Set `mode = "live"` (and ideally `testnet = true` first), then run `tradewind --config live.toml --live`.
+3. Set `mode = "live"` (and ideally `testnet = true` first), then run `tradewind --config live.toml --live`. In a testnet session only Binance, Binance USD-M, Bybit and OKX (demo) can trade; Coinbase, Kraken, Bitget and KuCoin have no test environment wired up, so they stay market-data only rather than reaching production.
 4. Type `LIVE` at the prompt. The header turns red and shows `LIVE`. Venues without keys or without an execution client reject orders rather than silently paper-trading.
 
 On exit, Tradewind cancels its open orders. **Use small sizes first.** The connectors follow each venue's documented API, but every exchange has its own rules on symbols, tick and lot sizes and rate limits (see [limitations](#known-limitations-and-roadmap)).
@@ -226,7 +227,7 @@ Replay always runs in paper mode, so strategies and manual orders are tested aga
 ```
 crates/
 ├── tw-core        domain types: ExchangeId, Instrument, orders, fills, positions, events, OrderBook
-├── tw-exchanges   generic reconnecting WebSocket runner + 16 protocol modules (17 venues),
+├── tw-exchanges   generic reconnecting WebSocket runner + 15 protocol modules (16 venues),
 │                  signed REST execution clients (8 venues), credentials
 ├── tw-engine      event loop, market state + NBBO + arbitrage scan, OMS, paper exchange,
 │                  risk, portfolio/PnL, smart order router, strategies, alerts,
@@ -241,7 +242,7 @@ One engine task owns all state. Feed tasks push normalized `MarketEvent`s into a
 ## Development
 
 ```sh
-cargo test --workspace                                   # 51 tests
+cargo test --workspace                                   # 61 tests
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 TW_DUMP_TUI=1 cargo test -p tw-tui every_tab_renders -- --nocapture   # print every TUI tab
@@ -259,6 +260,9 @@ The tests cover parsers for every venue (using sample payloads in each venue's d
 - Books come from snapshot-style channels where possible. Checksum validation (Kraken, OKX, Bitget) and REST snapshot plus diff sync aren't implemented yet.
 - WebSockets connect directly and don't use an HTTPS proxy.
 - Execution on Bitget is spot only. Bitstamp, Bitfinex, Gate, Gemini, HTX, Crypto.com, Deribit, Hyperliquid and BitMEX are market-data plus paper only for now.
+- PnL and the session-loss limit add amounts across quote currencies as-is. That's fine when everything is quoted in USD/USDT/USDC; mixing quotes (e.g. BTC-quoted pairs) needs FX conversion, which is next on the list.
+- Fees are taken as reported. Venues that charge fees in the base asset or another coin (OKX `feeCcy`, KuCoin, Bybit spot) aren't converted to quote yet.
+- Replay drives market data at recorded pace, but strategy timers still use wall-clock time.
 - Traditional instruments (equities, futures, FX) are planned. `Instrument` and `ExchangeId` are the extension points.
 - The app isn't notarized; Developer ID signing can be added to CI once there's a certificate.
 

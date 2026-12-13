@@ -30,10 +30,16 @@ pub fn incremental_fill(o: &Order, vo: &VenueOrder) -> Option<Fill> {
     if delta <= Decimal::ZERO {
         return None;
     }
-    let avg = vo.avg_price.unwrap_or(o.request.price.unwrap_or_default());
+    let fallback = o.request.price.filter(|p| *p > Decimal::ZERO).unwrap_or(o.avg_price);
+    let avg = vo.avg_price.filter(|p| *p > Decimal::ZERO).unwrap_or(fallback);
     // Price of the new slice = (total notional now - notional seen) / delta.
-    let px = ((avg * vo.filled_qty) - (o.avg_price * o.filled_qty)) / delta;
-    let fee = vo.fee.map(|f| (f - o.fees).max(Decimal::ZERO)).unwrap_or_default();
+    let mut px = ((avg * vo.filled_qty) - (o.avg_price * o.filled_qty)) / delta;
+    if px <= Decimal::ZERO {
+        // Venue omitted or rounded the average: never book a zero or negative price.
+        px = avg;
+    }
+    // Signed: a negative delta is a rebate adjustment, not something to drop.
+    let fee = vo.fee.map(|f| f - o.fees).unwrap_or_default();
     Some(Fill {
         client_id: o.client_id.clone(),
         exchange: o.request.exchange,
@@ -82,5 +88,33 @@ mod tests {
         assert_eq!(f2.price, dec!(98.5));
         o.apply_fill(&f2);
         assert!(incremental_fill(&o, &vo(dec!(3), dec!(99))).is_none());
+    }
+
+    #[test]
+    fn missing_average_never_books_zero_price() {
+        let req = OrderRequest::market(ExchangeId::Okx, Instrument::spot("BTC", "USDT"), Side::Buy, dec!(1));
+        let mut o = Order::new("m".into(), req, false);
+        o.apply_fill(&Fill {
+            client_id: "m".into(),
+            exchange: ExchangeId::Okx,
+            instrument: Instrument::spot("BTC", "USDT"),
+            side: Side::Buy,
+            price: dec!(100),
+            qty: dec!(0.5),
+            fee: dec!(0),
+            liquidity: Liquidity::Taker,
+            ts_ms: 0,
+            trade_id: None,
+        });
+        let vo = VenueOrder {
+            venue_id: "v".into(),
+            client_id: None,
+            status: OrderStatus::Canceled,
+            filled_qty: dec!(0.6),
+            avg_price: None,
+            fee: None,
+        };
+        let f = incremental_fill(&o, &vo).unwrap();
+        assert!(f.price > Decimal::ZERO);
     }
 }

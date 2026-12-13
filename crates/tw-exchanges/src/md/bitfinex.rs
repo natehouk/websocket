@@ -87,7 +87,7 @@ impl WsProtocol for Bitfinex {
                     self.chans.insert(id, (chan, inst.clone()));
                 }
             } else if ev == "info" && v["code"].as_u64() == Some(20051) {
-                anyhow::bail!("server requested reconnect");
+                return Err(crate::ws::ReconnectRequested("bitfinex info 20051".into()).into());
             }
             return Ok(vec![]);
         }
@@ -96,7 +96,7 @@ impl WsProtocol for Bitfinex {
             return Ok(vec![]);
         };
         let ex = ExchangeId::Bitfinex;
-        let payload = &arr[1];
+        let Some(payload) = arr.get(1) else { return Ok(vec![]) };
         if payload == "hb" {
             return Ok(vec![]);
         }
@@ -128,7 +128,7 @@ impl WsProtocol for Bitfinex {
                     // initial snapshot: newest first
                     payload.as_array().unwrap().iter().rev().collect()
                 } else if payload == "te" {
-                    vec![&arr[2]]
+                    arr.get(2).into_iter().collect()
                 } else {
                     vec![] // "tu" duplicates "te"
                 };
@@ -188,6 +188,8 @@ mod tests {
                 r#"[10,"hb"]"#,
                 r#"[11,"te",[401597395,1574694478808,-0.005,7245.3]]"#,
                 r#"[12,[7616.5,31.89,7617.5,43.35,-550.8,-0.0674,7617.1,8314.71,8257.8,7500]]"#,
+                r#"[10]"#,
+                r#"[11,"te"]"#,
             ],
         );
         let b = books(&ev);
@@ -196,5 +198,8 @@ mod tests {
         assert!(b[1].bids[0].qty.is_zero());
         assert_eq!(trades(&ev)[0].side, Some(Side::Sell));
         assert_eq!(tickers(&ev)[0].change_24h_pct, Some(dec!(-6.74)));
+        let mut out = vec![];
+        let e = p.handle_text(r#"{"event":"info","code":20051,"msg":"Stopping"}"#, &mut out).unwrap_err();
+        assert!(e.is::<crate::ws::ReconnectRequested>());
     }
 }

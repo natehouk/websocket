@@ -57,13 +57,23 @@ impl WsProtocol for Deribit {
         let name = ch.split('.').nth(1).unwrap_or_default();
         let Some(inst) = self.syms.get(name).cloned() else { return Ok(vec![]) };
         let ex = ExchangeId::Deribit;
+        // Inverse contracts (BTC-PERPETUAL) are sized in USD; the engine works in base units.
+        let inverse = inst.kind == tw_core::InstrumentKind::Perp && inst.quote == "USD";
+        let base = |px: rust_decimal::Decimal, amt: rust_decimal::Decimal| {
+            if inverse && !px.is_zero() {
+                (amt / px).round_dp(8)
+            } else {
+                amt
+            }
+        };
+        let to_base = |lv: Vec<Level>| lv.into_iter().map(|l| Level::new(l.price, base(l.price, l.qty))).collect::<Vec<_>>();
         if ch.starts_with("book.") {
             out.push(book_ev(
                 ex,
                 &inst,
                 BookUpdateKind::Snapshot,
-                levels(d.get("bids"))?,
-                levels(d.get("asks"))?,
+                to_base(levels(d.get("bids"))?),
+                to_base(levels(d.get("asks"))?),
                 d["change_id"].as_u64(),
                 ts_ms(d.get("timestamp")),
             ));
@@ -73,7 +83,7 @@ impl WsProtocol for Deribit {
                     exchange: ex,
                     instrument: inst.clone(),
                     price: dec(&t["price"])?,
-                    qty: dec(&t["amount"])?,
+                    qty: base(dec(&t["price"])?, dec(&t["amount"])?),
                     side: t["direction"].as_str().and_then(side_from),
                     ts_ms: ts_ms(t.get("timestamp")),
                     id: t.get("trade_id").map(str_of),
@@ -119,7 +129,9 @@ mod tests {
             ],
         );
         assert_eq!(books(&ev)[0].seq, Some(109615));
-        assert_eq!(trades(&ev)[0].qty, dec!(10));
+        // 10 USD at 8950 → base BTC
+        assert_eq!(trades(&ev)[0].qty, dec!(0.00111732));
+        assert_eq!(books(&ev)[0].bids[0].qty, dec!(0.25)); // 40 USD at 160
         assert_eq!(tickers(&ev)[0].change_24h_pct, Some(dec!(-1.5)));
     }
 }

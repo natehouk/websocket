@@ -12,6 +12,8 @@ use tw_core::{ClientOrderId, ExchangeId, Instrument, MarketEvent, Order, OrderRe
 
 pub enum Action {
     Place(OrderRequest),
+    /// Place every order only if all of them pass risk (e.g. both arbitrage legs).
+    PlaceGroup(Vec<OrderRequest>),
     Cancel(ClientOrderId),
     /// Cancel every open order tagged with this strategy's id.
     CancelMine,
@@ -146,14 +148,35 @@ pub(crate) fn bps(x: Decimal) -> Decimal {
     x / Decimal::from(10_000)
 }
 
-/// Round a price to a sensible number of decimals for its magnitude.
-pub(crate) fn tick_round(p: Decimal) -> Decimal {
-    let dp = if p >= Decimal::from(1000) {
+fn price_dp(p: Decimal) -> u32 {
+    if p >= Decimal::from(1000) {
         2
     } else if p >= Decimal::ONE {
         4
     } else {
         8
-    };
-    p.round_dp(dp)
+    }
+}
+
+/// Round a price to a sensible number of decimals for its magnitude.
+pub(crate) fn tick_round(p: Decimal) -> Decimal {
+    p.round_dp(price_dp(p))
+}
+
+/// Round up (`up = true`) or down, for limits that must not exceed a cap.
+pub(crate) fn tick_round_toward(p: Decimal, up: bool) -> Decimal {
+    use rust_decimal::RoundingStrategy::{AwayFromZero, ToZero};
+    p.round_dp_with_strategy(price_dp(p), if up { AwayFromZero } else { ToZero })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn capped_rounding() {
+        assert_eq!(tick_round_toward(dec!(1001.006), false), dec!(1001.00));
+        assert_eq!(tick_round_toward(dec!(1001.001), true), dec!(1001.01));
+    }
 }

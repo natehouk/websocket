@@ -13,7 +13,8 @@ pub struct RouteLeg {
     pub limit: Decimal,
 }
 
-/// Plan child orders for `qty` of `inst`, across `venues` (all known venues when empty).
+/// Plan child orders for `qty` of `inst`, across `venues` (`None` = every venue;
+/// `Some(&[])` = no eligible venue, so no legs).
 /// `limit` caps the price we are willing to pay (buy) or accept (sell).
 pub fn route(
     m: &MarketState,
@@ -21,14 +22,14 @@ pub fn route(
     side: Side,
     qty: Decimal,
     limit: Option<Decimal>,
-    venues: &[ExchangeId],
+    venues: Option<&[ExchangeId]>,
     fee_bps: Decimal,
 ) -> Vec<RouteLeg> {
     let fee = fee_bps / Decimal::from(10_000);
     // (effective price, raw price, qty, venue)
     let mut levels: Vec<(Decimal, Decimal, Decimal, ExchangeId)> = vec![];
     for (ex, md) in m.venues_for(inst) {
-        if !venues.is_empty() && !venues.contains(&ex) {
+        if venues.is_some_and(|v| !v.contains(&ex)) {
             continue;
         }
         let lv = match side {
@@ -103,12 +104,15 @@ mod tests {
         add(&mut m, ExchangeId::Binance, &[(dec!(100), dec!(1)), (dec!(102), dec!(5))]);
         add(&mut m, ExchangeId::Okx, &[(dec!(101), dec!(2))]);
         let i = Instrument::spot("BTC", "USDT");
-        let legs = route(&m, &i, Side::Buy, dec!(4), None, &[], dec!(0));
+        let legs = route(&m, &i, Side::Buy, dec!(4), None, None, dec!(0));
         assert_eq!(legs.len(), 2);
         assert_eq!(legs[0], RouteLeg { exchange: ExchangeId::Binance, qty: dec!(2), limit: dec!(102) });
         assert_eq!(legs[1], RouteLeg { exchange: ExchangeId::Okx, qty: dec!(2), limit: dec!(101) });
-        let capped = route(&m, &i, Side::Buy, dec!(4), Some(dec!(101)), &[], dec!(0));
+        let capped = route(&m, &i, Side::Buy, dec!(4), Some(dec!(101)), None, dec!(0));
         assert_eq!(capped.iter().map(|l| l.qty).sum::<Decimal>(), dec!(3));
         assert_eq!(to_orders(&i, Side::Buy, &legs, "sor").len(), 2);
+        assert!(route(&m, &i, Side::Buy, dec!(4), None, Some(&[]), dec!(0)).is_empty());
+        let okx_only = route(&m, &i, Side::Buy, dec!(4), None, Some(&[ExchangeId::Okx]), dec!(0));
+        assert_eq!(okx_only.len(), 1);
     }
 }

@@ -46,10 +46,9 @@ impl Portfolio {
         self.fill_count += 1;
     }
 
-    pub fn set_balances(&mut self, bals: Vec<Balance>) {
-        if let Some(ex) = bals.first().map(|b| b.exchange) {
-            self.balances.retain(|(e, _), _| *e != ex);
-        }
+    /// Replace one venue's balances (an empty list clears it).
+    pub fn set_balances(&mut self, ex: ExchangeId, bals: Vec<Balance>) {
+        self.balances.retain(|(e, _), _| *e != ex);
         for b in bals {
             self.balances.insert((b.exchange, b.asset.clone()), b);
         }
