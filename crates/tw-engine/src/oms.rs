@@ -30,8 +30,10 @@ pub fn incremental_fill(o: &Order, vo: &VenueOrder) -> Option<Fill> {
     if delta <= Decimal::ZERO {
         return None;
     }
-    let fallback = o.request.price.filter(|p| *p > Decimal::ZERO).unwrap_or(o.avg_price);
-    let avg = vo.avg_price.filter(|p| *p > Decimal::ZERO).unwrap_or(fallback);
+    let fallback = o.request.price.filter(|p| *p > Decimal::ZERO).or((o.avg_price > Decimal::ZERO).then_some(o.avg_price));
+    // No usable price at all: defer. Our filled qty is unchanged, so the next
+    // snapshot that carries an average still produces this fill.
+    let avg = vo.avg_price.filter(|p| *p > Decimal::ZERO).or(fallback)?;
     // Price of the new slice = (total notional now - notional seen) / delta.
     let mut px = ((avg * vo.filled_qty) - (o.avg_price * o.filled_qty)) / delta;
     if px <= Decimal::ZERO {
@@ -88,6 +90,23 @@ mod tests {
         assert_eq!(f2.price, dec!(98.5));
         o.apply_fill(&f2);
         assert!(incremental_fill(&o, &vo(dec!(3), dec!(99))).is_none());
+    }
+
+    #[test]
+    fn unpriced_fill_is_deferred_not_zero() {
+        let req = OrderRequest::market(ExchangeId::Okx, Instrument::spot("BTC", "USDT"), Side::Buy, dec!(1));
+        let o = Order::new("m".into(), req, false);
+        let mut vo = VenueOrder {
+            venue_id: "v".into(),
+            client_id: None,
+            status: OrderStatus::PartiallyFilled,
+            filled_qty: dec!(0.5),
+            avg_price: None,
+            fee: None,
+        };
+        assert!(incremental_fill(&o, &vo).is_none());
+        vo.avg_price = Some(dec!(100));
+        assert_eq!(incremental_fill(&o, &vo).unwrap().price, dec!(100));
     }
 
     #[test]

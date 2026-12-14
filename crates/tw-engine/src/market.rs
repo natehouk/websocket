@@ -67,6 +67,18 @@ pub struct VenueStatus {
     pub rate: f64,
     rate_window_start: i64,
     rate_window_count: u64,
+    /// Status of each connection serving this venue.
+    pub conns: BTreeMap<String, ConnectionStatus>,
+}
+
+fn status_rank(s: ConnectionStatus) -> u8 {
+    match s {
+        ConnectionStatus::Connected => 0,
+        ConnectionStatus::Connecting => 1,
+        ConnectionStatus::Reconnecting => 2,
+        ConnectionStatus::Disconnected => 3,
+        ConnectionStatus::Error => 4,
+    }
 }
 
 impl Default for VenueStatus {
@@ -81,6 +93,7 @@ impl Default for VenueStatus {
             rate: 0.0,
             rate_window_start: tw_core::now_ms(),
             rate_window_count: 0,
+            conns: BTreeMap::new(),
         }
     }
 }
@@ -113,19 +126,25 @@ impl MarketState {
         self.total_msgs += 1;
         let ex = ev.exchange();
         let v = self.venues.entry(ex).or_default();
-        if let MarketEvent::Status { status, detail, .. } = ev {
-            if *status == ConnectionStatus::Connected {
-                v.connected_since_ms = Some(now);
-            } else if *status == ConnectionStatus::Reconnecting {
+        if let MarketEvent::Status { status, detail, conn, scope, .. } = ev {
+            if *status == ConnectionStatus::Reconnecting {
                 v.reconnects += 1;
+            }
+            // A venue is only as healthy as its least healthy connection.
+            v.conns.insert(conn.clone(), *status);
+            let worst = v.conns.values().copied().max_by_key(|s| status_rank(*s)).unwrap_or(*status);
+            if worst == ConnectionStatus::Connected {
+                v.connected_since_ms.get_or_insert(now);
+            } else {
                 v.connected_since_ms = None;
             }
-            v.status = *status;
+            v.status = worst;
             v.detail = detail.clone();
             if matches!(status, ConnectionStatus::Reconnecting | ConnectionStatus::Disconnected | ConnectionStatus::Error) {
-                // Stale quotes must not be traded against: drop books and quotes until fresh data arrives.
-                for ((e, _), md) in self.markets.iter_mut() {
-                    if *e == ex {
+                // Stale quotes must not be traded against: drop this connection's books and
+                // quotes until fresh data arrives (other connections' books stay intact).
+                for ((e, i), md) in self.markets.iter_mut() {
+                    if *e == ex && (scope.is_empty() || scope.contains(i)) {
                         md.book.clear();
                         md.ticker.bid = None;
                         md.ticker.ask = None;
@@ -144,7 +163,8 @@ impl MarketState {
             v.rate_window_start = now;
             v.rate_window_count = 0;
         }
-        if v.status != ConnectionStatus::Connected {
+        // Feeds that report per-connection status are governed by it; otherwise data implies up.
+        if v.conns.is_empty() && v.status != ConnectionStatus::Connected {
             v.status = ConnectionStatus::Connected;
             v.connected_since_ms.get_or_insert(now);
         }
@@ -321,7 +341,23 @@ mod tests {
         assert_eq!(s.venues[&ExchangeId::Binance].status, ConnectionStatus::Connected);
         assert_eq!(s.get(ExchangeId::Okx, &i).unwrap().mids.len(), 1);
         // disconnect invalidates executable quotes
-        s.apply(&MarketEvent::Status { exchange: ExchangeId::Okx, status: ConnectionStatus::Reconnecting, detail: String::new() });
+        let st = |status, conn: &str, scope: Vec<Instrument>| MarketEvent::Status {
+            exchange: ExchangeId::Okx,
+            status,
+            detail: String::new(),
+            conn: conn.into(),
+            scope,
+        };
+        s.apply(&st(ConnectionStatus::Connected, "a", vec![i.clone()]));
+        s.apply(&st(ConnectionStatus::Connected, "b", vec![Instrument::spot("ETH", "USDT")]));
+        // only connection b drops: BTC book (owned by a) survives, venue shows not-connected
+        s.apply(&st(ConnectionStatus::Reconnecting, "b", vec![Instrument::spot("ETH", "USDT")]));
+        assert!(s.get(ExchangeId::Okx, &i).unwrap().bid().is_some());
+        assert_eq!(s.venues[&ExchangeId::Okx].status, ConnectionStatus::Reconnecting);
+        // data on a healthy connection doesn't mask the down one
+        s.apply(&book(ExchangeId::Okx, dec!(102), dec!(103)));
+        assert_eq!(s.venues[&ExchangeId::Okx].status, ConnectionStatus::Reconnecting);
+        s.apply(&st(ConnectionStatus::Reconnecting, "a", vec![i.clone()]));
         assert!(s.get(ExchangeId::Okx, &i).unwrap().bid().is_none());
         assert!(s.arbs(dec!(0)).is_empty());
     }

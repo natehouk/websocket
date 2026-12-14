@@ -185,11 +185,18 @@ impl PaperExchange {
                                 Side::Buy => l.price < px,
                                 Side::Sell => l.price > px,
                             };
-                            // Consume a given crossing level once, not again on every
-                            // unrelated book update that leaves it unchanged.
-                            if through && self.book_consumed.get(&o.client_id) != Some(&(l.price, l.qty)) {
-                                fill_qty = l.qty.min(o.remaining());
+                            // Liquidity at a crossing level is consumed once: unchanged or
+                            // shrinking quantity adds nothing; growth adds only the increase.
+                            // Once the level stops crossing, the marker resets.
+                            if !through {
+                                self.book_consumed.remove(&o.client_id);
+                            } else {
+                                let fresh = match self.book_consumed.get(&o.client_id) {
+                                    Some((p, seen)) if *p == l.price => (l.qty - *seen).max(Decimal::ZERO),
+                                    _ => l.qty,
+                                };
                                 self.book_consumed.insert(o.client_id.clone(), (l.price, l.qty));
+                                fill_qty = fresh.min(o.remaining());
                             }
                         }
                     }

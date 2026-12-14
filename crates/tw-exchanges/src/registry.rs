@@ -38,44 +38,44 @@ pub fn market_data_protocols(
     let all: Vec<Instrument> = instruments.iter().filter(|i| supports_kind(ex, i.kind)).cloned().collect();
     let mut h = vec![];
     macro_rules! spawn {
-        ($p:expr) => {
-            h.push(run_feed($p, tx.clone(), shutdown.clone()))
+        ($p:expr, $scope:expr) => {
+            h.push(run_feed($p, $scope.to_vec(), tx.clone(), shutdown.clone()))
         };
     }
     if all.is_empty() {
         return h;
     }
     match ex {
-        ExchangeId::Binance => spawn!(md::binance::Binance::spot(&spot)),
+        ExchangeId::Binance => spawn!(md::binance::Binance::spot(&spot), spot),
         ExchangeId::BinanceUsdm => {
-            spawn!(md::binance::Binance::usdm(&perp, md::binance::UsdmRoute::Public));
-            spawn!(md::binance::Binance::usdm(&perp, md::binance::UsdmRoute::Market));
+            spawn!(md::binance::Binance::usdm(&perp, md::binance::UsdmRoute::Public), perp);
+            spawn!(md::binance::Binance::usdm(&perp, md::binance::UsdmRoute::Market), perp);
         }
-        ExchangeId::Coinbase => spawn!(md::coinbase::Coinbase::new(&spot)),
-        ExchangeId::Kraken => spawn!(md::kraken::Kraken::new(&spot)),
-        ExchangeId::Bitstamp => spawn!(md::bitstamp::Bitstamp::new(&spot)),
+        ExchangeId::Coinbase => spawn!(md::coinbase::Coinbase::new(&spot), spot),
+        ExchangeId::Kraken => spawn!(md::kraken::Kraken::new(&spot), spot),
+        ExchangeId::Bitstamp => spawn!(md::bitstamp::Bitstamp::new(&spot), spot),
         ExchangeId::Bybit => {
             if !spot.is_empty() {
-                spawn!(md::bybit::Bybit::new(InstrumentKind::Spot, &spot));
+                spawn!(md::bybit::Bybit::new(InstrumentKind::Spot, &spot), spot);
             }
             if !perp.is_empty() {
-                spawn!(md::bybit::Bybit::new(InstrumentKind::Perp, &perp));
+                spawn!(md::bybit::Bybit::new(InstrumentKind::Perp, &perp), perp);
             }
         }
-        ExchangeId::Okx => spawn!(md::okx::Okx::new(&all)),
+        ExchangeId::Okx => spawn!(md::okx::Okx::new(&all), all),
         ExchangeId::Bitfinex => {
             for chunk in spot.chunks(8) {
-                spawn!(md::bitfinex::Bitfinex::new(chunk));
+                spawn!(md::bitfinex::Bitfinex::new(chunk), chunk);
             }
         }
-        ExchangeId::Kucoin => spawn!(md::kucoin::Kucoin::new(&spot)),
-        ExchangeId::Gateio => spawn!(md::gateio::Gateio::new(&spot)),
-        ExchangeId::Gemini => spawn!(md::gemini::Gemini::new(&spot)),
-        ExchangeId::Htx => spawn!(md::htx::Htx::new(&spot)),
-        ExchangeId::Bitget => spawn!(md::bitget::Bitget::new(&all)),
-        ExchangeId::CryptoCom => spawn!(md::cryptocom::CryptoCom::new(&all)),
-        ExchangeId::Deribit => spawn!(md::deribit::Deribit::new(&perp)),
-        ExchangeId::Hyperliquid => spawn!(md::hyperliquid::Hyperliquid::new(&perp)),
+        ExchangeId::Kucoin => spawn!(md::kucoin::Kucoin::new(&spot), spot),
+        ExchangeId::Gateio => spawn!(md::gateio::Gateio::new(&spot), spot),
+        ExchangeId::Gemini => spawn!(md::gemini::Gemini::new(&spot), spot),
+        ExchangeId::Htx => spawn!(md::htx::Htx::new(&spot), spot),
+        ExchangeId::Bitget => spawn!(md::bitget::Bitget::new(&all), all),
+        ExchangeId::CryptoCom => spawn!(md::cryptocom::CryptoCom::new(&all), all),
+        ExchangeId::Deribit => spawn!(md::deribit::Deribit::new(&perp), perp),
+        ExchangeId::Hyperliquid => spawn!(md::hyperliquid::Hyperliquid::new(&perp), perp),
     }
     h
 }

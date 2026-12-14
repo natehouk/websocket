@@ -23,8 +23,18 @@ pub fn parse_dec(s: &str) -> Result<Decimal> {
     Decimal::from_str(s).or_else(|_| Decimal::from_scientific(s)).map(|d| d.normalize()).map_err(|e| anyhow!("bad decimal {s:?}: {e}"))
 }
 
+/// A malformed book row means the local book may have diverged (a deletion could
+/// have been lost): end the session so the venue sends a fresh snapshot.
+fn book_corrupt(e: anyhow::Error) -> anyhow::Error {
+    crate::ws::ReconnectRequested(format!("malformed book level ({e:#})")).into()
+}
+
 /// Parse `[[price, qty, ...], ...]` arrays.
 pub fn levels(v: Option<&Value>) -> Result<Vec<Level>> {
+    levels_inner(v).map_err(book_corrupt)
+}
+
+fn levels_inner(v: Option<&Value>) -> Result<Vec<Level>> {
     let Some(Value::Array(arr)) = v else { return Ok(vec![]) };
     arr.iter()
         .map(|l| {
@@ -40,7 +50,7 @@ pub fn levels(v: Option<&Value>) -> Result<Vec<Level>> {
 /// Parse `[{price_key: .., qty_key: ..}, ...]` arrays.
 pub fn levels_obj(v: Option<&Value>, pk: &str, qk: &str) -> Result<Vec<Level>> {
     let Some(Value::Array(arr)) = v else { return Ok(vec![]) };
-    arr.iter().map(|l| Ok(Level::new(dec(&l[pk])?, dec(&l[qk])?))).collect()
+    arr.iter().map(|l| Ok(Level::new(dec(&l[pk])?, dec(&l[qk])?))).collect::<Result<_>>().map_err(book_corrupt)
 }
 
 pub fn side_from(s: &str) -> Option<Side> {
@@ -107,7 +117,8 @@ mod tests {
 
     #[test]
     fn short_levels_are_errors_not_panics() {
-        assert!(levels(Some(&json!([["1"]]))).is_err());
+        let e = levels(Some(&json!([["1"]]))).unwrap_err();
+        assert!(e.is::<crate::ws::ReconnectRequested>());
         assert!(levels(Some(&json!([]))).unwrap().is_empty());
     }
 

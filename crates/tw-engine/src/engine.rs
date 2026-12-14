@@ -232,6 +232,19 @@ impl Engine {
     }
 
     async fn stop(&mut self) {
+        // Block new orders, then let in-flight placements report back (up to 3 s) so
+        // accepted orders have their venue ids before the final cancel pass.
+        self.state.write().kill_switch = true;
+        for slot in self.strategies.iter_mut() {
+            slot.enabled = false;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while self.state.read().open_orders().any(|o| !o.paper && o.status == OrderStatus::PendingNew) {
+            match tokio::time::timeout_at(deadline, self.int_rx.recv()).await {
+                Ok(Some(i)) => self.on_internal(i),
+                _ => break,
+            }
+        }
         let _ = self.shutdown_tx.send(true);
         // Cancel resting orders on the way out so nothing is left working.
         let open: Vec<Order> = self.state.read().open_orders().cloned().collect();
@@ -272,7 +285,7 @@ impl Engine {
         if let Some(r) = self.recorder.as_mut() {
             let _ = r.write("md", &ev);
         }
-        if let MarketEvent::Status { exchange, status, detail } = &ev {
+        if let MarketEvent::Status { exchange, status, detail, .. } = &ev {
             let lvl = match status {
                 tw_core::ConnectionStatus::Connected | tw_core::ConnectionStatus::Connecting => LogLevel::Info,
                 _ => LogLevel::Warn,
@@ -698,8 +711,9 @@ impl Engine {
                 }
             }
             Internal::PlaceFailed { client_id, err } => {
-                self.cancel_after_ack.remove(&client_id);
                 let definitive = is_definitive_reject(&err);
+                // A cancel requested before the ack stays wanted if the order may be live.
+                let wanted_cancel = self.cancel_after_ack.remove(&client_id) && !definitive;
                 let u = {
                     let st = self.state.read();
                     let Some(o) = st.orders.get(&client_id) else { return };
@@ -721,6 +735,11 @@ impl Engine {
                         .log(LogLevel::Error, format!("order {client_id} placement unconfirmed ({err}); reconciling via status polls"));
                 }
                 self.pump(vec![ExecEvent::OrderUpdate(u)], vec![]);
+                if wanted_cancel {
+                    // Status is New now, so this sends a cancel by client id.
+                    let ev = self.cancel(&client_id);
+                    self.pump(ev, vec![]);
+                }
             }
             Internal::Status { client_id, vo } => {
                 self.polling.remove(&client_id);
@@ -841,7 +860,9 @@ impl Engine {
 /// the order might still have been accepted)?
 fn is_definitive_reject(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
-    if e.contains("timed out") || e.contains("timeout") || e.contains("connection") || e.contains("http 5") {
+    // Venue-side internal errors: the order may still have been accepted.
+    let server_error = e.starts_with("bybit 10016:") || e.contains("server error") || e.contains("internal error");
+    if e.contains("timed out") || e.contains("timeout") || e.contains("connection") || e.contains("http 5") || server_error {
         return false;
     }
     e.contains("http 4")
@@ -860,5 +881,6 @@ mod tests {
         assert!(!d("error sending request: operation timed out"));
         assert!(!d("HTTP 502 Bad Gateway: "));
         assert!(!d("error sending request: connection reset"));
+        assert!(!d("bybit 10016: \"Server error.\""));
     }
 }

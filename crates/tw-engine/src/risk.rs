@@ -62,7 +62,9 @@ impl RiskManager {
             return Err(format!("session loss {} beyond limit {}", net.round_dp(2), l.max_session_loss));
         }
         let md = st.market.get(req.exchange, &req.instrument);
-        let mid = md.and_then(|m| m.mid());
+        // Executable reference only: live bid and ask. A last-trade fallback (kept for
+        // display) must not make a disconnected venue look tradable.
+        let mid = md.and_then(|m| Some((m.bid()? + m.ask()?) / Decimal::TWO));
         if mid.is_none() && l.require_market_data {
             return Err(format!("no market data for {} {}", req.exchange, req.instrument));
         }
@@ -100,7 +102,18 @@ impl RiskManager {
         if req.reduce_only {
             // Must oppose the position and not exceed it (closing exactly is fine).
             let opposes = (pos > Decimal::ZERO && req.side == Side::Sell) || (pos < Decimal::ZERO && req.side == Side::Buy);
-            if !opposes || req.qty > pos.abs() {
+            // Closing quantity already working on the same side reserves part of the position.
+            let reserved: Decimal = st
+                .open_orders()
+                .filter(|o| {
+                    o.request.reduce_only
+                        && o.request.exchange == req.exchange
+                        && o.request.instrument == req.instrument
+                        && o.request.side == req.side
+                })
+                .map(|o| o.remaining())
+                .sum();
+            if !opposes || req.qty + reserved > pos.abs() {
                 return Err(format!("reduce-only {} {} would not reduce position {pos}", req.side, req.qty));
             }
         } else {

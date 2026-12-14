@@ -13,8 +13,8 @@ pub struct Twap {
     start_ms: Option<i64>,
     sent: u32,
     filled: Decimal,
-    /// Orders whose fills are already counted (terminal updates can repeat).
-    counted: std::collections::HashSet<String>,
+    /// Cumulative filled qty per child order, updated on every report (partial or terminal).
+    child_filled: std::collections::HashMap<String, Decimal>,
 }
 
 impl Twap {
@@ -41,7 +41,7 @@ impl Twap {
             start_ms: None,
             sent: 0,
             filled: Decimal::ZERO,
-            counted: Default::default(),
+            child_filled: Default::default(),
         }
     }
 }
@@ -92,8 +92,12 @@ impl Strategy for Twap {
         )]
     }
     fn on_order(&mut self, _st: &EngineState, o: &Order) -> Vec<Action> {
-        if o.status.is_terminal() && self.counted.insert(o.client_id.clone()) {
-            self.filled += o.filled_qty;
+        // Cumulative per child, so partial fills count immediately and repeats never double-count.
+        let prev = self.child_filled.insert(o.client_id.clone(), o.filled_qty).unwrap_or_default();
+        if o.filled_qty > prev {
+            self.filled += o.filled_qty - prev;
+        } else {
+            self.child_filled.insert(o.client_id.clone(), prev);
         }
         vec![]
     }

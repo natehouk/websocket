@@ -11,6 +11,9 @@ pub struct KrakenExec {
     creds: Credentials,
     /// Kraken rejects non-increasing nonces per key, including under concurrency.
     last_nonce: std::sync::atomic::AtomicI64,
+    /// Held from nonce allocation until the response arrives, so requests reach
+    /// Kraken in nonce order (concurrent place/cancel could otherwise invert them).
+    gate: tokio::sync::Mutex<()>,
 }
 
 /// Kraken accepts free-text client ids of at most 18 characters.
@@ -21,7 +24,7 @@ pub fn kraken_clid(id: &str) -> String {
 
 impl KrakenExec {
     pub fn new(creds: Credentials) -> Self {
-        Self { creds, last_nonce: std::sync::atomic::AtomicI64::new(0) }
+        Self { creds, last_nonce: std::sync::atomic::AtomicI64::new(0), gate: tokio::sync::Mutex::new(()) }
     }
 
     fn next_nonce(&self) -> i64 {
@@ -46,6 +49,7 @@ impl KrakenExec {
     }
 
     async fn private(&self, method: &str, mut params: Vec<(String, String)>) -> Result<Value> {
+        let _turn = self.gate.lock().await;
         let nonce = self.next_nonce().to_string();
         params.insert(0, ("nonce".into(), nonce.clone()));
         let body = super::binance::serde_urlencoded_pairs(&params);

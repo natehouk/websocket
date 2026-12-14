@@ -64,19 +64,32 @@ pub struct FeedHandle {
 }
 
 /// Spawn a feed. It runs until `shutdown` flips to true.
-pub fn run_feed<P: WsProtocol>(mut proto: P, tx: mpsc::Sender<MarketEvent>, mut shutdown: watch::Receiver<bool>) -> FeedHandle {
+pub fn run_feed<P: WsProtocol>(
+    mut proto: P,
+    scope: Vec<tw_core::Instrument>,
+    tx: mpsc::Sender<MarketEvent>,
+    mut shutdown: watch::Receiver<bool>,
+) -> FeedHandle {
     let exchange = proto.exchange();
     let label = proto.label();
     let lbl = label.clone();
+    let conn = format!("{label} [{}]", scope.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    let status = move |status: ConnectionStatus, detail: String| MarketEvent::Status {
+        exchange,
+        status,
+        detail,
+        conn: conn.clone(),
+        scope: scope.clone(),
+    };
     let task = tokio::spawn(async move {
         let mut backoff = Duration::from_millis(500);
         loop {
             if *shutdown.borrow() {
                 break;
             }
-            let _ = tx.send(MarketEvent::Status { exchange, status: ConnectionStatus::Connecting, detail: lbl.clone() }).await;
+            let _ = tx.send(status(ConnectionStatus::Connecting, lbl.clone())).await;
             let started = std::time::Instant::now();
-            let res = session(&mut proto, &tx, &mut shutdown).await;
+            let res = session(&mut proto, &tx, &mut shutdown, &status).await;
             if *shutdown.borrow() {
                 break;
             }
@@ -89,20 +102,24 @@ pub fn run_feed<P: WsProtocol>(mut proto: P, tx: mpsc::Sender<MarketEvent>, mut 
             if started.elapsed() > Duration::from_secs(60) {
                 backoff = Duration::from_millis(500);
             }
-            let _ = tx.send(MarketEvent::Status { exchange, status: ConnectionStatus::Reconnecting, detail }).await;
+            let _ = tx.send(status(ConnectionStatus::Reconnecting, detail)).await;
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {}
                 _ = shutdown.changed() => {}
             }
             backoff = (backoff * 2).min(Duration::from_secs(30));
         }
-        let _ = tx.send(MarketEvent::Status { exchange, status: ConnectionStatus::Disconnected, detail: lbl }).await;
+        let _ = tx.send(status(ConnectionStatus::Disconnected, lbl)).await;
     });
     FeedHandle { exchange, label, task }
 }
 
-async fn session<P: WsProtocol>(proto: &mut P, tx: &mpsc::Sender<MarketEvent>, shutdown: &mut watch::Receiver<bool>) -> Result<()> {
-    let exchange = proto.exchange();
+async fn session<P: WsProtocol>(
+    proto: &mut P,
+    tx: &mpsc::Sender<MarketEvent>,
+    shutdown: &mut watch::Receiver<bool>,
+    status: &(impl Fn(ConnectionStatus, String) -> MarketEvent + Send + Sync),
+) -> Result<()> {
     let url = proto.url().await?;
     debug!(target: "feed", "{} connecting {url}", proto.label());
     let (ws, _) = tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(url.as_str()))
@@ -118,7 +135,7 @@ async fn session<P: WsProtocol>(proto: &mut P, tx: &mpsc::Sender<MarketEvent>, s
         sink.send(Message::Text(sub.into())).await?;
     }
     info!(target: "feed", "{} connected", proto.label());
-    let _ = tx.send(MarketEvent::Status { exchange, status: ConnectionStatus::Connected, detail: proto.label() }).await;
+    let _ = tx.send(status(ConnectionStatus::Connected, proto.label())).await;
 
     let hb = proto.heartbeat();
     let mut hb_timer = tokio::time::interval(hb.as_ref().map(|h| h.0).unwrap_or(Duration::from_secs(3600)));

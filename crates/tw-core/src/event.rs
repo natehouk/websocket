@@ -60,10 +60,28 @@ pub enum ConnectionStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MarketEvent {
-    Book { exchange: ExchangeId, instrument: Instrument, update: BookUpdate },
+    Book {
+        exchange: ExchangeId,
+        instrument: Instrument,
+        update: BookUpdate,
+    },
     Trade(Trade),
-    Ticker { exchange: ExchangeId, instrument: Instrument, ticker: Ticker },
-    Status { exchange: ExchangeId, status: ConnectionStatus, detail: String },
+    Ticker {
+        exchange: ExchangeId,
+        instrument: Instrument,
+        ticker: Ticker,
+    },
+    Status {
+        exchange: ExchangeId,
+        status: ConnectionStatus,
+        detail: String,
+        /// Which connection this is (a venue can have several).
+        #[serde(default)]
+        conn: String,
+        /// Instruments carried by that connection (empty = the whole venue).
+        #[serde(default)]
+        scope: Vec<Instrument>,
+    },
 }
 
 impl MarketEvent {
