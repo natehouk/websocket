@@ -33,20 +33,24 @@ pub fn incremental_fill(o: &Order, vo: &VenueOrder, allow_fallback: bool) -> Opt
     if delta <= Decimal::ZERO {
         return None;
     }
-    let fallback = if allow_fallback {
-        o.request.price.filter(|p| *p > Decimal::ZERO).or((o.avg_price > Decimal::ZERO).then_some(o.avg_price))
-    } else {
-        None
+    let venue_avg = vo.avg_price.filter(|p| *p > Decimal::ZERO);
+    let px = match venue_avg {
+        // Venue average is cumulative: new slice = (total notional now - notional seen) / delta.
+        Some(avg) => {
+            let p = ((avg * vo.filled_qty) - (o.avg_price * o.filled_qty)) / delta;
+            // Rounded or inconsistent averages: never book a zero or negative price.
+            if p > Decimal::ZERO {
+                p
+            } else {
+                avg
+            }
+        }
+        // No venue average: price the new slice itself at the fallback (limit or prior
+        // average), never back-solved as if the fallback were cumulative. Otherwise defer:
+        // our filled qty is unchanged, so a later priced snapshot still produces this fill.
+        None if allow_fallback => o.request.price.filter(|p| *p > Decimal::ZERO).or((o.avg_price > Decimal::ZERO).then_some(o.avg_price))?,
+        None => return None,
     };
-    // No usable price at all: defer. Our filled qty is unchanged, so the next
-    // snapshot that carries an average still produces this fill.
-    let avg = vo.avg_price.filter(|p| *p > Decimal::ZERO).or(fallback)?;
-    // Price of the new slice = (total notional now - notional seen) / delta.
-    let mut px = ((avg * vo.filled_qty) - (o.avg_price * o.filled_qty)) / delta;
-    if px <= Decimal::ZERO {
-        // Venue omitted or rounded the average: never book a zero or negative price.
-        px = avg;
-    }
     // Signed: a negative delta is a rebate adjustment, not something to drop.
     let fee = vo.fee.map(|f| f - o.fees).unwrap_or_default();
     Some(Fill {
@@ -97,6 +101,34 @@ mod tests {
         assert_eq!(f2.price, dec!(98.5));
         o.apply_fill(&f2);
         assert!(incremental_fill(&o, &vo(dec!(3), dec!(99)), true).is_none());
+    }
+
+    #[test]
+    fn fallback_prices_the_slice_not_the_cumulative_average() {
+        let req = OrderRequest::limit(ExchangeId::Okx, Instrument::spot("BTC", "USDT"), Side::Buy, dec!(1), dec!(101));
+        let mut o = Order::new("s".into(), req, false);
+        o.apply_fill(&Fill {
+            client_id: "s".into(),
+            exchange: ExchangeId::Okx,
+            instrument: Instrument::spot("BTC", "USDT"),
+            side: Side::Buy,
+            price: dec!(90),
+            qty: dec!(0.9),
+            fee: dec!(0),
+            liquidity: Liquidity::Taker,
+            ts_ms: 0,
+            trade_id: None,
+        });
+        let vo = VenueOrder {
+            venue_id: "v".into(),
+            client_id: None,
+            status: OrderStatus::Filled,
+            filled_qty: dec!(1),
+            avg_price: None,
+            fee: None,
+        };
+        assert!(incremental_fill(&o, &vo, false).is_none());
+        assert_eq!(incremental_fill(&o, &vo, true).unwrap().price, dec!(101)); // not 200
     }
 
     #[test]

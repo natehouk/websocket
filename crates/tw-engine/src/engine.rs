@@ -256,7 +256,7 @@ impl Engine {
         for slot in self.strategies.iter_mut() {
             slot.enabled = false;
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while self.state.read().open_orders().any(|o| !o.paper && o.status == OrderStatus::PendingNew) {
             match tokio::time::timeout_at(deadline, self.int_rx.recv()).await {
                 Ok(Some(i)) => self.on_internal(i),
@@ -266,6 +266,17 @@ impl Engine {
         let _ = self.shutdown_tx.send(true);
         // Cancel resting orders on the way out so nothing is left working.
         let open: Vec<Order> = self.state.read().open_orders().cloned().collect();
+        for o in open.iter().filter(|o| !o.paper && o.venue_id.is_none()) {
+            // Never acknowledged: the venue may or may not have it. Cancel by client id is
+            // attempted below; venues that need their own id (Coinbase, Kraken) can't.
+            tracing::error!(
+                "shutdown: {} {} {} {} has no venue acknowledgement — verify it on the venue",
+                o.client_id,
+                o.request.exchange,
+                o.request.side,
+                o.request.instrument
+            );
+        }
         let mut pending = vec![];
         for o in open {
             if o.paper {
