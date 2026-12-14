@@ -25,12 +25,19 @@ impl IdGen {
 }
 
 /// Turn a venue status snapshot into the incremental fill since our last view.
-pub fn incremental_fill(o: &Order, vo: &VenueOrder) -> Option<Fill> {
+/// `allow_fallback`: when the venue gives no average, price the slice at the order's
+/// limit (or prior average) instead of deferring. The engine enables this only after
+/// several unpriced polls, so real averages win whenever the venue reports them.
+pub fn incremental_fill(o: &Order, vo: &VenueOrder, allow_fallback: bool) -> Option<Fill> {
     let delta = vo.filled_qty - o.filled_qty;
     if delta <= Decimal::ZERO {
         return None;
     }
-    let fallback = o.request.price.filter(|p| *p > Decimal::ZERO).or((o.avg_price > Decimal::ZERO).then_some(o.avg_price));
+    let fallback = if allow_fallback {
+        o.request.price.filter(|p| *p > Decimal::ZERO).or((o.avg_price > Decimal::ZERO).then_some(o.avg_price))
+    } else {
+        None
+    };
     // No usable price at all: defer. Our filled qty is unchanged, so the next
     // snapshot that carries an average still produces this fill.
     let avg = vo.avg_price.filter(|p| *p > Decimal::ZERO).or(fallback)?;
@@ -83,13 +90,13 @@ mod tests {
             avg_price: Some(p),
             fee: None,
         };
-        let f1 = incremental_fill(&o, &vo(dec!(1), dec!(100))).unwrap();
+        let f1 = incremental_fill(&o, &vo(dec!(1), dec!(100)), true).unwrap();
         o.apply_fill(&f1);
-        let f2 = incremental_fill(&o, &vo(dec!(3), dec!(99))).unwrap();
+        let f2 = incremental_fill(&o, &vo(dec!(3), dec!(99)), true).unwrap();
         assert_eq!(f2.qty, dec!(2));
         assert_eq!(f2.price, dec!(98.5));
         o.apply_fill(&f2);
-        assert!(incremental_fill(&o, &vo(dec!(3), dec!(99))).is_none());
+        assert!(incremental_fill(&o, &vo(dec!(3), dec!(99)), true).is_none());
     }
 
     #[test]
@@ -104,9 +111,9 @@ mod tests {
             avg_price: None,
             fee: None,
         };
-        assert!(incremental_fill(&o, &vo).is_none());
+        assert!(incremental_fill(&o, &vo, true).is_none()); // no price anywhere
         vo.avg_price = Some(dec!(100));
-        assert_eq!(incremental_fill(&o, &vo).unwrap().price, dec!(100));
+        assert_eq!(incremental_fill(&o, &vo, true).unwrap().price, dec!(100));
     }
 
     #[test]
@@ -133,7 +140,7 @@ mod tests {
             avg_price: None,
             fee: None,
         };
-        let f = incremental_fill(&o, &vo).unwrap();
+        let f = incremental_fill(&o, &vo, true).unwrap();
         assert!(f.price > Decimal::ZERO);
     }
 }

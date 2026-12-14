@@ -180,6 +180,10 @@ impl PaperExchange {
                 MarketEvent::Book { exchange, instrument, .. } if *exchange == r.exchange && *instrument == r.instrument => {
                     if let Some(md) = market.get(r.exchange, &r.instrument) {
                         let opp = md.book.best(r.side.opposite());
+                        if opp.is_none() {
+                            // Opposite side emptied: any returning liquidity is new.
+                            self.book_consumed.remove(&o.client_id);
+                        }
                         if let Some(l) = opp {
                             let through = match r.side {
                                 Side::Buy => l.price < px,

@@ -92,8 +92,11 @@ pub struct Engine {
     shutdown_rx: watch::Receiver<bool>,
     feeds: Vec<FeedHandle>,
     polling: HashSet<String>,
-    /// Live orders cancelled before the venue acknowledged them.
-    cancel_after_ack: HashSet<String>,
+    /// Live orders the user/strategy wants cancelled. Kept until the order is
+    /// terminal or definitively rejected; reconciliation re-sends the cancel.
+    cancel_wanted: HashSet<String>,
+    /// Consecutive polls that reported executed qty without an average price.
+    unpriced_polls: HashMap<String, u32>,
     ticks: u64,
 }
 
@@ -164,7 +167,8 @@ impl Engine {
             shutdown_rx,
             feeds: vec![],
             polling: HashSet::new(),
-            cancel_after_ack: HashSet::new(),
+            cancel_wanted: HashSet::new(),
+            unpriced_polls: HashMap::new(),
             ticks: 0,
         };
         (engine, handle)
@@ -196,6 +200,20 @@ impl Engine {
             };
             state.write().log(lvl, msg);
         });
+    }
+
+    /// Register a live execution client directly (custom venues, tests). Only takes
+    /// effect in live mode.
+    pub fn set_live_client(&mut self, client: Arc<dyn ExecutionClient>) {
+        if self.cfg.mode != Mode::Live {
+            return;
+        }
+        let ex = client.exchange();
+        self.live.insert(ex, client);
+        let mut st = self.state.write();
+        if !st.live_venues.contains(&ex) {
+            st.live_venues.push(ex);
+        }
     }
 
     /// Sender for injecting market events (tests, custom feeds).
@@ -379,6 +397,16 @@ impl Engine {
 
     /// Returns the updated order when an exec event touched one.
     fn apply_exec(&mut self, e: ExecEvent) -> Option<Order> {
+        let o = self.apply_exec_inner(e);
+        if let Some(o) = &o {
+            if o.status.is_terminal() {
+                self.cancel_wanted.remove(&o.client_id);
+            }
+        }
+        o
+    }
+
+    fn apply_exec_inner(&mut self, e: ExecEvent) -> Option<Order> {
         let mut st = self.state.write();
         match e {
             ExecEvent::OrderUpdate(u) => {
@@ -552,9 +580,9 @@ impl Engine {
             return self.paper.cancel(id).into_iter().collect();
         }
         let Some(client) = self.live.get(&o.request.exchange).cloned() else { return vec![] };
+        self.cancel_wanted.insert(o.client_id.clone());
         if o.status == OrderStatus::PendingNew {
             // Not acknowledged yet (some venues need the venue id to cancel): cancel on ack.
-            self.cancel_after_ack.insert(o.client_id.clone());
             return vec![];
         }
         if let Some(x) = self.state.write().orders.get_mut(id) {
@@ -705,7 +733,7 @@ impl Engine {
                     o.clone()
                 };
                 self.pump(vec![ExecEvent::OrderUpdate(u)], vec![]);
-                if self.cancel_after_ack.remove(&client_id) {
+                if self.cancel_wanted.contains(&client_id) {
                     let ev = self.cancel(&client_id);
                     self.pump(ev, vec![]);
                 }
@@ -713,7 +741,10 @@ impl Engine {
             Internal::PlaceFailed { client_id, err } => {
                 let definitive = is_definitive_reject(&err);
                 // A cancel requested before the ack stays wanted if the order may be live.
-                let wanted_cancel = self.cancel_after_ack.remove(&client_id) && !definitive;
+                let wanted_cancel = self.cancel_wanted.contains(&client_id) && !definitive;
+                if definitive {
+                    self.cancel_wanted.remove(&client_id);
+                }
                 let u = {
                     let st = self.state.read();
                     let Some(o) = st.orders.get(&client_id) else { return };
@@ -745,16 +776,41 @@ impl Engine {
                 self.polling.remove(&client_id);
                 let Some(o) = self.state.read().orders.get(&client_id).cloned() else { return };
                 let mut ev = vec![];
-                if let Some(f) = incremental_fill(&o, &vo) {
+                // Prefer the venue's own average; after 5 polls without one, fall back to
+                // the order's limit so a venue that never reports it can't stall the fill.
+                let unpriced = vo.avg_price.is_none_or(|p| p <= Decimal::ZERO) && vo.filled_qty > o.filled_qty;
+                let n = if unpriced { *self.unpriced_polls.entry(client_id.clone()).and_modify(|n| *n += 1).or_insert(1) } else { 0 };
+                let fill = incremental_fill(&o, &vo, n > 5);
+                if fill.is_some() {
+                    if n > 5 {
+                        self.state.write().log(
+                            LogLevel::Warn,
+                            format!("{client_id}: venue never reported an average price; booked at the order's limit"),
+                        );
+                    }
+                    self.unpriced_polls.remove(&client_id);
+                }
+                // Executed qty we couldn't price yet: keep the order open (and polled)
+                // until a snapshot carries an average, even if the venue says it's done.
+                let deferred = fill.is_none() && vo.filled_qty > o.filled_qty;
+                if let Some(f) = fill {
                     ev.push(ExecEvent::Fill(f));
                 }
-                if vo.status != o.status && !(o.status == OrderStatus::PendingCancel && vo.status.is_open()) {
+                if !deferred && vo.status != o.status && !(o.status == OrderStatus::PendingCancel && vo.status.is_open()) {
                     let mut u = o.clone();
                     u.status = vo.status;
                     u.venue_id = Some(vo.venue_id);
                     ev.push(ExecEvent::OrderUpdate(u));
                 }
                 self.pump(ev, vec![]);
+                // A wanted cancel that hasn't taken (e.g. it failed and the order was
+                // restored to open) is re-sent on each reconciliation pass.
+                let still_open =
+                    self.state.read().orders.get(&client_id).map(|o| o.status.is_open() && o.status != OrderStatus::PendingCancel);
+                if still_open == Some(true) && self.cancel_wanted.contains(&client_id) {
+                    let ev = self.cancel(&client_id);
+                    self.pump(ev, vec![]);
+                }
             }
             Internal::StatusFailed { client_id } => {
                 self.polling.remove(&client_id);

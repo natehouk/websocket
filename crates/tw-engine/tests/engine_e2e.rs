@@ -119,3 +119,66 @@ async fn smart_order_and_arb_strategy() {
     h.shutdown();
     tokio::time::timeout(Duration::from_secs(3), task).await.expect("engine shut down in time").expect("engine task ok");
 }
+
+/// Venue mock: reports a terminal fill with no average first, then the priced snapshot.
+struct UnpricedThenPriced {
+    polls: std::sync::atomic::AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl tw_exchanges::ExecutionClient for UnpricedThenPriced {
+    fn exchange(&self) -> ExchangeId {
+        ExchangeId::Binance
+    }
+    async fn place_order(&self, _c: &str, _r: &OrderRequest) -> anyhow::Result<tw_exchanges::PlaceAck> {
+        Ok(tw_exchanges::PlaceAck { venue_id: "v1".into() })
+    }
+    async fn cancel_order(&self, _i: &Instrument, _c: &str, _v: Option<&str>) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn order_status(&self, _i: &Instrument, c: &str, _v: Option<&str>) -> anyhow::Result<tw_exchanges::VenueOrder> {
+        let n = self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(tw_exchanges::VenueOrder {
+            venue_id: "v1".into(),
+            client_id: Some(c.into()),
+            status: OrderStatus::Filled,
+            filled_qty: dec!(1),
+            avg_price: if n == 0 { None } else { Some(dec!(100.5)) },
+            fee: None,
+        })
+    }
+    async fn balances(&self) -> anyhow::Result<Vec<Balance>> {
+        Ok(vec![])
+    }
+}
+
+#[tokio::test]
+async fn live_terminal_unpriced_fill_is_booked_once_priced() {
+    let mut cfg = Config::default();
+    cfg.markets.truncate(1);
+    cfg.mode = tw_engine::Mode::Live;
+    let (mut engine, h) = Engine::new(cfg, true);
+    engine.set_live_client(std::sync::Arc::new(UnpricedThenPriced { polls: Default::default() }));
+    let md = engine.market_sender();
+    let task = tokio::spawn(engine.run());
+    md.send(book(ExchangeId::Binance, dec!(100), dec!(101))).await.unwrap();
+    settle().await;
+    let i = Instrument::spot("BTC", "USDT");
+    h.send(Command::Place(OrderRequest::limit(ExchangeId::Binance, i.clone(), Side::Buy, dec!(1), dec!(101))));
+    // First poll (~1 s) is unpriced and must not close the order; the second books it.
+    for _ in 0..600 {
+        if h.state.read().portfolio.position(ExchangeId::Binance, &i).is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    {
+        let st = h.state.read();
+        let p = st.portfolio.position(ExchangeId::Binance, &i).expect("fill booked after priced snapshot");
+        assert_eq!(p.qty, dec!(1));
+        assert_eq!(p.avg_entry, dec!(100.5));
+        assert!(st.orders.values().any(|o| !o.paper && o.status == OrderStatus::Filled));
+    }
+    h.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}
