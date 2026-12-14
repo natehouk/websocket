@@ -1,0 +1,111 @@
+# Tradewind configuration.
+# Paper trading is the default. Live trading needs BOTH `mode = "live"` here
+# AND the `--live` flag on the command line, plus API keys in the environment:
+#   TW_<EXCHANGE>_API_KEY, TW_<EXCHANGE>_API_SECRET, TW_<EXCHANGE>_PASSPHRASE (OKX, KuCoin, Bitget)
+# e.g. TW_BINANCE_API_KEY / TW_BINANCE_API_SECRET. Keys are never read from this file.
+
+mode = "paper"          # "paper" | "live"
+testnet = false         # live orders go to Binance/Bybit testnets and OKX demo trading
+taker_fee_bps = 10      # fee assumption for arbitrage math
+trade_history = 200
+chart_points = 900
+# journal_dir = "journal"          # JSONL log of every order and fill
+# record_path = "recordings/md.jsonl"  # record market data for replay/backtests
+
+[risk]
+max_order_notional = 25000
+max_position_notional = 100000
+max_open_orders = 200
+price_band_pct = 5
+max_orders_per_sec = 20
+max_session_loss = 5000     # kill switch trips below -5000 net
+require_market_data = true
+
+[paper]
+maker_fee_bps = 1
+taker_fee_bps = 5
+starting_cash = 100000
+fill_ratio = 1.0            # share of each print through our price we assume we get
+
+# Instruments are "BASE/QUOTE" for spot, "BASE/QUOTE:PERP" for linear perpetuals.
+[[markets]]
+exchange = "binance"
+instruments = [{ base = "BTC", quote = "USDT" }, { base = "ETH", quote = "USDT" }]
+
+[[markets]]
+exchange = "okx"
+instruments = [{ base = "BTC", quote = "USDT" }, { base = "ETH", quote = "USDT" }, { base = "BTC", quote = "USDT", kind = "perp" }]
+
+[[markets]]
+exchange = "bybit"
+instruments = [{ base = "BTC", quote = "USDT" }, { base = "BTC", quote = "USDT", kind = "perp" }]
+
+[[markets]]
+exchange = "coinbase"
+instruments = [{ base = "BTC", quote = "USD" }, { base = "ETH", quote = "USD" }]
+
+[[markets]]
+exchange = "kraken"
+instruments = [{ base = "BTC", quote = "USD" }, { base = "ETH", quote = "USD" }]
+
+[[markets]]
+exchange = "hyperliquid"
+instruments = [{ base = "BTC", quote = "USD", kind = "perp" }]
+
+# --- Strategies (all disabled until you flip `enabled` or press Space in the TUI) ---
+
+[[strategies]]
+type = "cross_arb"
+id = "arb-btc"
+instrument = { base = "BTC", quote = "USDT" }
+venues = []              # empty = every venue quoting the instrument
+min_net_bps = 5
+max_size = 0.01
+cooldown_ms = 5000
+enabled = false
+
+[[strategies]]
+type = "market_maker"
+id = "mm-eth-okx"
+exchange = "okx"
+instrument = { base = "ETH", quote = "USDT" }
+half_spread_bps = 8
+size = 0.05
+max_inventory = 0.5
+requote_bps = 2
+skew_bps_per_unit = 10
+enabled = false
+
+[[strategies]]
+type = "twap"
+id = "twap-btc-buy"
+exchange = "binance"
+instrument = { base = "BTC", quote = "USDT" }
+side = "buy"
+total_qty = 0.05
+duration_secs = 600
+slices = 20
+limit_bps = 5
+enabled = false
+
+[[strategies]]
+type = "ema_cross"
+id = "ema-btc"
+exchange = "bybit"
+instrument = { base = "BTC", quote = "USDT", kind = "perp" }
+fast = 12
+slow = 48
+sample_secs = 5
+size = 0.01
+allow_short = true
+enabled = false
+
+# --- Alerts (fire once each time the condition becomes true) ---
+
+[[alerts]]
+kind = "arb_above_bps"
+bps = 10
+
+[[alerts]]
+kind = "venue_down"
+exchange = "binance"
